@@ -1009,6 +1009,8 @@ DECLARE
   subject_token         text;
   subject_token_type    text;
 
+  vAssertionIssuer      text;
+
   vType                 char;
 
   vUsername             text;
@@ -1043,6 +1045,22 @@ BEGIN
   IF grant_type = 'urn:ietf:params:oauth:grant-type:jwt-bearer' THEN
     assertion := pPayload->>'assertion';
     scope := pPayload->>'scope';
+
+    -- An assertion of an external provider is accepted only through that
+    -- provider's sign-in callback, which calls daemon.login directly. This
+    -- grant serves internal providers; an issuer code shared with an external
+    -- provider is refused too, and a malformed assertion is left to
+    -- daemon.login, which reports it.
+    BEGIN
+      SELECT convert_from(url_decode(r[2]), 'utf8')::jsonb->>'iss' INTO vAssertionIssuer FROM regexp_split_to_array(assertion, '\.') r;
+    EXCEPTION WHEN others THEN
+      vAssertionIssuer := null;
+    END;
+
+    IF EXISTS (SELECT FROM oauth2.issuer i INNER JOIN oauth2.provider p ON p.id = i.provider WHERE i.code = coalesce(vAssertionIssuer, 'null') AND p.type = 'E') THEN
+      RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_grant', 'message', 'The assertion issuer is not accepted for this grant.'));
+    END IF;
+
     RETURN daemon.login(assertion, pAgent, pHost, scope);
   END IF;
 
