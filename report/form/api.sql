@@ -224,19 +224,26 @@ CREATE OR REPLACE FUNCTION api.build_report_form (
 AS $$
 DECLARE
   uForm     uuid;
+  uReport   uuid;
+  bFound    boolean;
 BEGIN
-  -- Only the administrator asks for a form. A kernel connection is not refused here (as for program, job, scheduler).
-  IF session_user <> 'kernel' AND NOT IsAdmin() THEN
+  -- The administrator asks for a form or, when the registry allows it, a reader of the form (and of its report,
+  -- when the id is a report): CheckReportBuildAccess. A kernel connection is not refused here (as for program, job,
+  -- scheduler). Anyone else learns nothing about an id that is neither: the refusal comes before NotFound.
+  SELECT id INTO uForm FROM db.report_form WHERE id = pId;
+  bFound := FOUND;
+
+  IF NOT bFound THEN
+    SELECT id, form INTO uReport, uForm FROM db.report WHERE id = pId;
+    bFound := FOUND;
+  END IF;
+
+  IF NOT CheckReportBuildAccess(uReport, uForm) THEN
     PERFORM AccessDenied();
   END IF;
 
-  SELECT id INTO uForm FROM db.report_form WHERE id = pId;
-
-  IF NOT FOUND THEN
-    SELECT form INTO uForm FROM db.report WHERE id = pId;
-    IF NOT FOUND THEN
-      PERFORM NotFound();
-    END IF;
+  IF NOT bFound THEN
+    PERFORM NotFound();
   END IF;
 
   RETURN BuildReportForm(uForm, pParams);

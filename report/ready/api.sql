@@ -272,9 +272,10 @@ AS $$
 DECLARE
   uId       uuid;
 BEGIN
-  -- Reports are written and built by the platform administrator alone. A kernel connection is not refused here
+  -- Reports are written by the platform administrator alone, and built by the administrator or, when the registry
+  -- allows it, by a reader of the report (CheckReportBuildAccess). A kernel connection is not refused here
   -- (as for program, job, scheduler); the data lock still applies to it.
-  IF session_user <> 'kernel' AND NOT IsAdmin() THEN
+  IF NOT CheckReportBuildAccess(pReport) THEN
     PERFORM AccessDenied();
   END IF;
 
@@ -299,13 +300,21 @@ CREATE OR REPLACE FUNCTION api.execute_report_ready (
   pId       uuid
 ) RETURNS   void
 AS $$
+DECLARE
+  uReport   uuid;
 BEGIN
   -- Reports are written and built by the platform administrator alone. A kernel connection is not refused here
   -- (as for program, job, scheduler); the data lock still applies to it.
-  -- The executor calls this in the session that asked for the build (an administrator) and, on its poll fallback and
-  -- after a restart, in the bot session of apibot: IsAdmin() is false for the bot, so the bot is let through by name.
+  -- The executor calls this in the session that asked for the build and, on its poll fallback and after a restart,
+  -- in the bot session of apibot: IsAdmin() is false for the bot, so the bot is let through by name. Anyone else
+  -- passes the same check as for the build (CheckReportBuildAccess) and must see the run and hold the update bit on
+  -- it: executing a run rewrites its output.
   IF session_user <> 'kernel' AND NOT IsAdmin() AND current_userid() IS DISTINCT FROM GetUser('apibot') THEN
-    PERFORM AccessDenied();
+    SELECT report INTO uReport FROM db.report_ready WHERE id = pId;
+
+    IF NOT (CheckReportBuildAccess(uReport) AND CheckObjectAccess(pId, B'110') AND CheckObjectArea(pId)) THEN
+      PERFORM AccessDenied();
+    END IF;
   END IF;
 
   PERFORM ExecuteReportReady(pId);

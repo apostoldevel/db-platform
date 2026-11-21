@@ -243,6 +243,113 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- ReportBuildByAccess ---------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Whether a user who is not an administrator may build a report that user can read.
+ *
+ * The registry value CURRENT_CONFIG \ CONFIG\Report \ BuildByAccess (boolean). Absent or false: reports are built
+ * by the administrator alone. True: a report is built by whoever holds the select bit of AOU on it (and on its
+ * form), except the platform reports that list users, sessions or arbitrary objects (AdminOnlyReportDefinitions).
+ * The configuration of a project decides what the routines of its own reports show to such a user.
+ * The value is written by the administrator (the registry routes refuse anyone else).
+ * @return {boolean} - TRUE when the value is set to true
+ * @see CheckReportBuildAccess
+ * @since 1.2.44
+ */
+CREATE OR REPLACE FUNCTION ReportBuildByAccess()
+RETURNS     boolean
+AS $$
+BEGIN
+  RETURN coalesce(RegGetValueBoolean('CURRENT_CONFIG', 'CONFIG\Report', 'BuildByAccess'), false);
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- AdminOnlyReportDefinitions --------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Form and routine functions of the platform reports that only an administrator builds.
+ *
+ * Reports of administrative data: users and groups, sessions, an arbitrary object by its id. A report whose
+ * form or any routine is one of them is built by the administrator alone, whatever ReportBuildByAccess says.
+ * A platform report function of the same kind is added to this list.
+ * @return {text[]} - Function names (column `definition` of report_form and report_routine)
+ * @see CheckReportBuildAccess
+ * @since 1.2.44
+ */
+CREATE OR REPLACE FUNCTION AdminOnlyReportDefinitions()
+RETURNS     text[]
+AS $$
+  SELECT ARRAY['rfc_user_list', 'rpc_user_list', 'rfc_session_list', 'rpc_session_list', 'rpc_object_info'];
+$$ LANGUAGE SQL IMMUTABLE
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- CheckReportBuildAccess ------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Whether the current session may build a report, ask for its form, or execute its run.
+ *
+ * A kernel connection and an administrator: always. Anyone else: only when ReportBuildByAccess() is on, the
+ * caller holds the select bit of AOU on the report and on its form, and neither the form nor any routine of the
+ * report is in AdminOnlyReportDefinitions(). Writing definitions (report, report_form, report_routine) is not
+ * decided here: it stays with the administrator.
+ * @param {uuid} pReport - Report definition (NULL when only a form is asked for)
+ * @param {uuid} pForm - Report form (NULL: the form of the report)
+ * @return {boolean} - TRUE when the build is allowed
+ * @see ReportBuildByAccess, AdminOnlyReportDefinitions
+ * @since 1.2.44
+ */
+CREATE OR REPLACE FUNCTION CheckReportBuildAccess (
+  pReport   uuid,
+  pForm     uuid DEFAULT null
+) RETURNS   boolean
+AS $$
+BEGIN
+  IF session_user = 'kernel' OR IsAdmin() THEN
+    RETURN true;
+  END IF;
+
+  IF NOT ReportBuildByAccess() THEN
+    RETURN false;
+  END IF;
+
+  IF pReport IS NULL AND pForm IS NULL THEN
+    RETURN false;
+  END IF;
+
+  IF pReport IS NOT NULL THEN
+    IF NOT CheckObjectAccess(pReport, B'100') THEN
+      RETURN false;
+    END IF;
+
+    IF EXISTS (SELECT FROM db.report_routine WHERE report = pReport AND definition = ANY (AdminOnlyReportDefinitions())) THEN
+      RETURN false;
+    END IF;
+
+    pForm := coalesce(pForm, (SELECT form FROM db.report WHERE id = pReport));
+  END IF;
+
+  IF pForm IS NOT NULL THEN
+    IF NOT CheckObjectAccess(pForm, B'100') THEN
+      RETURN false;
+    END IF;
+
+    IF EXISTS (SELECT FROM db.report_form WHERE id = pForm AND definition = ANY (AdminOnlyReportDefinitions())) THEN
+      RETURN false;
+    END IF;
+  END IF;
+
+  RETURN true;
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- GetForReportDocumentJson ----------------------------------------------------
 --------------------------------------------------------------------------------
 /**
