@@ -4408,7 +4408,12 @@ BEGIN
 
   DELETE FROM db.member_area WHERE member = pId;
   DELETE FROM db.member_interface WHERE member = pId;
-  DELETE FROM db.member_group WHERE userid = pId;
+  -- The cached method rights of the members were computed from this group.
+  WITH removed AS (
+    DELETE FROM db.member_group WHERE userid = pId RETURNING member
+  )
+  DELETE FROM db.oma WHERE userid IN (SELECT member FROM removed);
+
   DELETE FROM db.profile WHERE userid = pId;
   DELETE FROM db.user WHERE id = pId;
 END;
@@ -4841,6 +4846,9 @@ BEGIN
   PERFORM CheckGroupChange(pGroup, true);
 
   INSERT INTO db.member_group (userid, member) VALUES (pGroup, pMember) ON CONFLICT (userid, member) DO NOTHING;
+
+  -- The cached method rights of the member were computed from its former groups.
+  DELETE FROM db.oma WHERE userid = pMember;
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
@@ -4873,6 +4881,9 @@ BEGIN
   PERFORM CheckGroupChange(userid, false) FROM db.member_group WHERE userid = coalesce(pGroup, userid) AND member = pMember;
 
   DELETE FROM db.member_group WHERE userid = coalesce(pGroup, userid) AND member = pMember;
+
+  -- The cached method rights of the member were computed from its former groups.
+  DELETE FROM db.oma WHERE userid = pMember;
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
@@ -4904,7 +4915,11 @@ BEGIN
 
   PERFORM CheckGroupChange(pGroup, false);
 
-  DELETE FROM db.member_group WHERE userid = pGroup AND member = coalesce(pMember, member);
+  -- The cached method rights of the removed members were computed from this group.
+  WITH removed AS (
+    DELETE FROM db.member_group WHERE userid = pGroup AND member = coalesce(pMember, member) RETURNING member
+  )
+  DELETE FROM db.oma WHERE userid IN (SELECT member FROM removed);
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
