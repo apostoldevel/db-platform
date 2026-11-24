@@ -62,6 +62,7 @@ GRANT SELECT ON api.file_data TO administrator;
  * @param {text} pDone - Success callback function name
  * @param {text} pFail - Failure callback function name
  * @return {SETOF api.file} - The created or updated file record
+ * @throws ReadOnlyError - When the session's account is read-only and is neither an administrator nor apibot
  * @throws AccessDenied - When the file exists and the session holds no write bit on it (CheckFileAccess), when pOwner names a user other than the session's own (new file) or the current owner (existing file) and the session is not privileged, or the entry lands under /public and the session may not publish (CheckFilePublish)
  * @see SetFile, NewFilePath, CheckFileAccess
  * @since 1.0.0
@@ -90,6 +91,13 @@ DECLARE
   vRoot     text;
   uOwner    uuid;
 BEGIN
+  -- A read-only account stores no file. Administrators and the bot apibot
+  -- (itself read-only) are the database's own writers and keep the right.
+  IF session_user <> 'kernel' AND NOT IsAdminOrBot()
+     AND coalesce((SELECT readonly FROM db.user WHERE id = current_userid() AND type = 'U'), false) THEN
+    PERFORM ReadOnlyError();
+  END IF;
+
   pPath := NULLIF(NULLIF(pPath, '/'), '');
 
   IF pId IS NULL THEN

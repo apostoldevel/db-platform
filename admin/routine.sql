@@ -114,6 +114,7 @@ $$ LANGUAGE plpgsql
  * @param {bool} pPhoneVerified - Whether the phone is verified
  * @param {text} pPicture - URL to user avatar/picture
  * @return {boolean} true if a row was updated
+ * @throws ReadOnlyError - When the account is read-only and the call changes its name or picture (not on a kernel connection)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION UpdateProfile (
@@ -131,6 +132,14 @@ CREATE OR REPLACE FUNCTION UpdateProfile (
 ) RETURNS           boolean
 AS $$
 BEGIN
+  -- The name and the picture of a read-only account stay as they are, as its
+  -- other data do in UpdateUser; the locale, area and interface may change.
+  IF session_user <> 'kernel'
+     AND num_nonnulls(pFamilyName, pGivenName, pPatronymicName, pPicture) > 0
+     AND coalesce((SELECT readonly FROM db.user WHERE id = pUserId AND type = 'U'), false) THEN
+    PERFORM ReadOnlyError();
+  END IF;
+
   UPDATE db.profile
      SET family_name = coalesce(pFamilyName, family_name),
          given_name = coalesce(pGivenName, given_name),
