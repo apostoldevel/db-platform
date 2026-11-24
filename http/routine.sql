@@ -531,13 +531,6 @@ BEGIN
 
     RETURN NEXT coalesce(params, jsonb_build_object());
 
-  WHEN 'log' THEN
-
-    FOR r IN SELECT * FROM http.log ORDER BY id DESC
-    LOOP
-      RETURN NEXT row_to_json(r);
-    END LOOP;
-
   ELSE
 
     RETURN NEXT json_build_object('error', json_build_object('code', 404, 'message', format('Path "%s" not found.', path)));

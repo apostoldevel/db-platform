@@ -65,7 +65,7 @@ HTTP request/response queue with logging and callback mechanism. Provides an out
 
 | Function | Returns | Purpose |
 |----------|---------|---------|
-| `http.get(path, headers, params)` | `SETOF json` | Handle GET: /v1/ping, /v1/time, /v1/headers, /v1/params, /v1/log |
+| `http.get(path, headers, params)` | `SETOF json` | Handle GET: /v1/ping, /v1/time, /v1/headers, /v1/params |
 | `http.post(path, headers, params, body)` | `SETOF json` | Handle POST: same routes + /v1/body |
 
 ### Outbound Fetch (3 overloads)
