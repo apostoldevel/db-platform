@@ -42,7 +42,7 @@ object (abstract)
 
 ### Views — 7
 
-`DocumentAreaTree`, `DocumentAreaTreeId`, `Document`, `CurrentDocument`, `AccessDocument`, `ObjectDocument`, and `FileAccess` — the read set of the `file` module's pair `FileObject` / `FileAccess`, defined here because its group clause reads `db.object_file` and `db.document` (since 1.2.24; see `file/INDEX.md`).
+`DocumentAreaTree`, `DocumentAreaTreeId`, `AccessObject` (the set-based form of the generic read set, replacing the bootstrap form of `entity/object/view.sql`), `Document`, `CurrentDocument`, `AccessDocument`, `ObjectDocument`, and `FileAccess` — the read set of the `file` module's pair `FileObject` / `FileAccess`, defined here because its group clause reads `db.object_file` and `db.document` (since 1.2.24; see `file/INDEX.md`).
 
 ### Functions — 14
 

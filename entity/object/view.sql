@@ -43,6 +43,19 @@ GRANT SELECT ON Object TO administrator;
 --------------------------------------------------------------------------------
 -- AccessObject ----------------------------------------------------------------
 --------------------------------------------------------------------------------
+-- The objects the session may read on the generic road (api.object, the
+-- object list of api.sql, api.search): the select bit in db.aou, the scope,
+-- and, for a document, its area in DocumentAreaTree of the session — the same
+-- bound every Document view applies. Class-level masks put an aou row of every
+-- role group on every object of the class, so db.aou alone does not separate
+-- the areas.
+--
+-- This is the bootstrap form: db.document and DocumentAreaTree belong to the
+-- document module, which create.psql and update.psql load after this file, so
+-- the area is asked through CheckObjectArea (plpgsql, resolved when called).
+-- entity/object/document/view.sql replaces the view with the set-based form of
+-- the same rows. Keep the two forms equal.
+--------------------------------------------------------------------------------
 
 CREATE OR REPLACE VIEW AccessObject
 AS
@@ -53,7 +66,8 @@ WITH _membergroup AS (
                   INNER JOIN db.object    o ON a.object = o.id
    WHERE o.scope = current_scope()
    GROUP BY a.object
-  HAVING (bit_or(a.allow) & ~bit_or(a.deny)) & B'100' = B'100';
+  HAVING (bit_or(a.allow) & ~bit_or(a.deny)) & B'100' = B'100'
+     AND CheckObjectArea(a.object);
 
 GRANT SELECT ON AccessObject TO administrator;
 

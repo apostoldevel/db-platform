@@ -87,7 +87,7 @@ table.sql → security.sql → view.sql → routine.sql → api.sql → rest.sql
 | View | Description |
 |------|-------------|
 | `Object` | Full object with entity/class/type/state/owner/scope metadata |
-| `AccessObject` | Filtered by aou `SELECT` permission + current_scope |
+| `AccessObject` | Filtered by aou `SELECT` permission + current_scope; a document also by its area in `DocumentAreaTree` (set-based form in `document/view.sql`) |
 | `AccessObjectId` | IDs only of accessible objects |
 | `ObjectMembers` | AOU entries with user info (deny/allow/mask as integers) |
 | `ObjectState` | Temporal state history with state labels |

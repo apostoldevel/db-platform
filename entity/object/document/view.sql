@@ -35,6 +35,30 @@ AS
 GRANT SELECT ON DocumentAreaTreeId TO administrator;
 
 --------------------------------------------------------------------------------
+-- AccessObject ----------------------------------------------------------------
+--------------------------------------------------------------------------------
+-- The set-based form of AccessObject (entity/object/view.sql holds the
+-- bootstrap form and why there are two): the same rows — the select bit in
+-- db.aou, the scope, and for a document its area in DocumentAreaTree — with
+-- the area tree read once per query instead of once per object.
+--------------------------------------------------------------------------------
+
+CREATE OR REPLACE VIEW AccessObject
+AS
+WITH _membergroup AS (
+  SELECT current_userid() AS userid UNION SELECT userid FROM db.member_group WHERE member = current_userid()
+) SELECT a.object
+    FROM db.aou a INNER JOIN _membergroup m ON a.userid = m.userid
+                  INNER JOIN db.object    o ON a.object = o.id
+                   LEFT JOIN db.document  d ON d.id = o.id
+   WHERE o.scope = current_scope()
+     AND (d.id IS NULL OR d.area IN (SELECT id FROM DocumentAreaTreeId))
+   GROUP BY a.object
+  HAVING (bit_or(a.allow) & ~bit_or(a.deny)) & B'100' = B'100';
+
+GRANT SELECT ON AccessObject TO administrator;
+
+--------------------------------------------------------------------------------
 -- FileAccess ------------------------------------------------------------------
 --------------------------------------------------------------------------------
 -- The set of files the current session may READ — the pair of FileObject
