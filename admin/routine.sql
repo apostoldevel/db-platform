@@ -4393,6 +4393,7 @@ CREATE OR REPLACE FUNCTION DeleteGroup (
 AS $$
 DECLARE
   vGroupName    text;
+  arMembers     uuid[];
 BEGIN
   IF session_user <> 'kernel' THEN
     IF NOT CheckAccessControlList(B'00000000010000000') THEN
@@ -4408,11 +4409,12 @@ BEGIN
 
   DELETE FROM db.member_area WHERE member = pId;
   DELETE FROM db.member_interface WHERE member = pId;
-  -- The cached method rights of the members were computed from this group.
   WITH removed AS (
     DELETE FROM db.member_group WHERE userid = pId RETURNING member
   )
-  DELETE FROM db.oma WHERE userid IN (SELECT member FROM removed);
+  SELECT array_agg(member) INTO arMembers FROM removed;
+
+  PERFORM ClearMethodAccessCache(arMembers);
 
   DELETE FROM db.profile WHERE userid = pId;
   DELETE FROM db.user WHERE id = pId;
@@ -4819,6 +4821,33 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- ClearMethodAccessCache ------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Drops the cached method rights (db.oma) of the given users, so that
+ *        the next CheckObjectMethodAccess computes them from their current
+ *        groups. Called on every change of group membership.
+ * @param {uuid[]} pMembers - User identifiers (NULL or empty: nothing to do)
+ * @return {void}
+ * @see CheckObjectMethodAccess
+ * @since 1.2.44
+ */
+CREATE OR REPLACE FUNCTION ClearMethodAccessCache (
+  pMembers      uuid[]
+) RETURNS       void
+AS $$
+BEGIN
+  -- db.oma belongs to the entity module, created after this one: the first
+  -- install adds members to groups before the table exists.
+  IF cardinality(pMembers) > 0 AND to_regclass('db.oma') IS NOT NULL THEN
+    DELETE FROM db.oma WHERE userid = ANY (pMembers);
+  END IF;
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- AddMemberToGroup ------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
@@ -4847,8 +4876,7 @@ BEGIN
 
   INSERT INTO db.member_group (userid, member) VALUES (pGroup, pMember) ON CONFLICT (userid, member) DO NOTHING;
 
-  -- The cached method rights of the member were computed from its former groups.
-  DELETE FROM db.oma WHERE userid = pMember;
+  PERFORM ClearMethodAccessCache(ARRAY[pMember]);
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
@@ -4882,8 +4910,7 @@ BEGIN
 
   DELETE FROM db.member_group WHERE userid = coalesce(pGroup, userid) AND member = pMember;
 
-  -- The cached method rights of the member were computed from its former groups.
-  DELETE FROM db.oma WHERE userid = pMember;
+  PERFORM ClearMethodAccessCache(ARRAY[pMember]);
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
@@ -4906,6 +4933,8 @@ CREATE OR REPLACE FUNCTION DeleteMemberFromGroup (
   pMember       uuid DEFAULT null
 ) RETURNS       void
 AS $$
+DECLARE
+  arMembers     uuid[];
 BEGIN
   IF session_user <> 'kernel' THEN
     IF NOT CheckAccessControlList(B'00000010000000000') THEN
@@ -4915,11 +4944,12 @@ BEGIN
 
   PERFORM CheckGroupChange(pGroup, false);
 
-  -- The cached method rights of the removed members were computed from this group.
   WITH removed AS (
     DELETE FROM db.member_group WHERE userid = pGroup AND member = coalesce(pMember, member) RETURNING member
   )
-  DELETE FROM db.oma WHERE userid IN (SELECT member FROM removed);
+  SELECT array_agg(member) INTO arMembers FROM removed;
+
+  PERFORM ClearMethodAccessCache(arMembers);
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
