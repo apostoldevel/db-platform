@@ -342,7 +342,7 @@ $$ LANGUAGE plpgsql
  *        no attempt: the type is not something a caller gets to probe.
  * @param {uuid} pTicket - Recovery ticket identifier
  * @param {text} pSecurityAnswer - Plain-text security answer to verify
- * @param {text} pType - R = password recovery, V = address verification; NULL = either
+ * @param {text} pType - R = password recovery, V = address verification; NULL = V
  * @return {uuid} User identifier on success, NULL on failure
  * @since 1.2.36
  */
@@ -358,6 +358,10 @@ DECLARE
   utilized          boolean;
   messages          text[];
 BEGIN
+  -- No type means a verification ticket: a password recovery ticket answers
+  -- only to a caller that asks for R by name.
+  pType := coalesce(pType, 'V');
+
   IF locale_code() = 'ru' THEN
     messages[1] := 'Секретный код уже был использован.';
     messages[2] := 'Успешно.';
@@ -375,7 +379,7 @@ BEGIN
   SELECT userId, (securityAnswer = crypt(pSecurityAnswer, securityAnswer)), used IS NOT NULL INTO uUserId, passed, utilized
     FROM db.recovery_ticket
    WHERE ticket = pTicket
-     AND (pType IS NULL OR type = pType)
+     AND type = pType
      AND validFromDate <= Now()
      AND validtoDate > Now()
      AND attempts < 5;
@@ -394,7 +398,7 @@ BEGIN
     END IF;
   ELSE
     -- Check if ticket exists but exceeded attempts
-    PERFORM FROM db.recovery_ticket WHERE ticket = pTicket AND (pType IS NULL OR type = pType) AND attempts >= 5;
+    PERFORM FROM db.recovery_ticket WHERE ticket = pTicket AND type = pType AND attempts >= 5;
     IF FOUND THEN
       PERFORM SetErrorMessage(messages[5]);
     ELSE
@@ -410,12 +414,10 @@ $$ LANGUAGE plpgsql
 
 --------------------------------------------------------------------------------
 /**
- * @brief Validates a ticket of any type against a security answer.
+ * @brief Validates a verification ticket (type V) against a security answer.
  *        Kept for callers that predate the ticket type -- project signups among
- *        them. A caller that acts on the owner's account passes the type.
- * @deprecated Fails open: a ticket of any type answers. Pass the type ('R' or
- *        'V') through CheckRecoveryTicket(uuid, text, text); a NULL type there
- *        opens every type just the same, so never pass a variable that may be NULL.
+ *        them. A password recovery ticket (type R) never answers here.
+ * @deprecated Pass the type ('R' or 'V') through CheckRecoveryTicket(uuid, text, text).
  * @param {uuid} pTicket - Recovery ticket identifier
  * @param {text} pSecurityAnswer - Plain-text security answer to verify
  * @return {uuid} User identifier on success, NULL on failure
