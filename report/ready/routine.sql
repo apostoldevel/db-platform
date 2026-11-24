@@ -71,7 +71,7 @@ $$ LANGUAGE plpgsql
  * @param {uuid} pParent - New parent object or NULL to keep
  * @param {uuid} pType - New type or NULL to keep
  * @param {uuid} pReport - New source report or NULL to keep
- * @param {text} pForm - New input parameters or NULL to keep
+ * @param {text} pForm - New input parameters as JSON text, or NULL to keep
  * @param {text} pLabel - New display label or NULL to keep
  * @param {text} pDescription - New description or NULL to keep
  * @return {void}
@@ -105,7 +105,7 @@ BEGIN
 
   UPDATE db.report_ready
      SET report = coalesce(pReport, report),
-         form = coalesce(pForm, form)
+         form = coalesce(pForm::jsonb, form)
    WHERE id = pId;
 
   uClass := GetObjectClass(pId);

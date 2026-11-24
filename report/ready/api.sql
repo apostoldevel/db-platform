@@ -135,7 +135,7 @@ BEGIN
     PERFORM ObjectNotFound('report ready', 'id', pId);
   END IF;
 
-  PERFORM EditReportReady(pId, pParent, pType, pReport, pForm, pLabel, pDescription);
+  PERFORM EditReportReady(pId, pParent, pType, pReport, pForm::text, pLabel, pDescription);
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
