@@ -43,7 +43,7 @@ table.sql → security.sql → view.sql → routine.sql → api.sql → rest.sql
 |-------|-------------|-------------|
 | `db.aom` | Object access mask (UNIX-style) | `object uuid`, 9-bit mask: `user/group/other × select/update/delete` |
 | `db.aou` | Object-user access | PK(`object`, `userid`), `deny bit(3)`, `allow bit(3)`, `mask bit(3)` (computed = allow & ~deny) |
-| `db.oma` | Object-method-user access | PK(`object`, `method`, `userid`), 3-bit mask: `{execute, visible, enable}` |
+| `db.oma` | Object-method-user access | PK(`object`, `method`, `userid`), 3-bit mask: `{execute, visible, enable}`. A cache: a member's rows are dropped on every change of group membership (`ClearMethodAccessCache`, 1.2.44); emptied once by patch P00000045 |
 
 ### State & Execution
 
