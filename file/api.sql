@@ -240,6 +240,7 @@ $$ LANGUAGE plpgsql
  *
  * @param {uuid} pId - File identifier to delete
  * @return {boolean} - TRUE if the file was deleted
+ * @throws ReadOnlyError - When the session's account is read-only and is neither an administrator nor apibot
  * @throws AccessDenied - When the file exists and the session holds no write bit on it
  * @see DeleteFile, CheckFileAccess
  * @since 1.0.0
@@ -249,6 +250,12 @@ CREATE OR REPLACE FUNCTION api.delete_file (
 ) RETURNS   boolean
 AS $$
 BEGIN
+  -- A read-only account deletes no file, as it stores none (api.set_file).
+  IF session_user <> 'kernel' AND NOT IsAdminOrBot()
+     AND coalesce((SELECT readonly FROM db.user WHERE id = current_userid() AND type = 'U'), false) THEN
+    PERFORM ReadOnlyError();
+  END IF;
+
   PERFORM FROM db.file WHERE id = pId;
   IF NOT FOUND THEN
     RETURN false;

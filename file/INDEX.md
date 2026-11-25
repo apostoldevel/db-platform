@@ -107,11 +107,11 @@ S3 config read from registry: `CONFIG\S3` keys: `Region`, `Endpoint`, `AccessKey
 
 | Function | Returns | Purpose |
 |----------|---------|---------|
-| `api.set_file(pId, pType, pMask, ..., pPath, ...)` | `SETOF api.file` | Create/update file, handles path→root mapping, decodes base64 data; an existing file needs the `w` bit (`AccessDenied` otherwise, since 1.2.24); `pOwner` naming anyone but the session's user (new file) or the file's current owner (existing file) needs the kernel, an administrator or the bot `apibot` (`IsAdminOrBot`, since 1.2.39) (`AccessDenied` otherwise, since 1.2.36) |
+| `api.set_file(pId, pType, pMask, ..., pPath, ...)` | `SETOF api.file` | Create/update file, handles path→root mapping, decodes base64 data; an existing file needs the `w` bit (`AccessDenied` otherwise, since 1.2.24); `pOwner` naming anyone but the session's user (new file) or the file's current owner (existing file) needs the kernel, an administrator or the bot `apibot` (`IsAdminOrBot`, since 1.2.39) (`AccessDenied` otherwise, since 1.2.36); `ReadOnlyError` for a read-only account that is neither an administrator nor apibot (since 1.2.44) |
 | `api.get_file(pId)` | `SETOF api.file_data` | Get file with base64-encoded content; empty set when not readable by the current session (`CheckFileAccess`) |
 | `api.get_file_id(pName, pPath)` | `uuid` | Resolve file ID by name + path |
 | `api.decode_file_access(pId, pUserId)` | `record (r, w, x)` | Effective access verdict; contract for FileServer's disk-cache path (since 1.2.22) |
-| `api.delete_file(pId)` | `boolean` | Delete file; `false` when there is none, `AccessDenied` without the `w` bit (since 1.2.24) |
+| `api.delete_file(pId)` | `boolean` | Delete file; `false` when there is none, `AccessDenied` without the `w` bit (since 1.2.24); `ReadOnlyError` for a read-only account that is neither an administrator nor apibot (since 1.2.44) |
 | `api.count_file(pSearch, pFilter)` | `SETOF bigint` | Count with search/filter — of the files the session may read: `api.sql('kernel', 'FileObject', …)` + `FileAccess` (since 1.2.24; before, the whole tree) |
 | `api.list_file(pSearch, pFilter, pLimit, pOffSet, pOrderBy)` | `SETOF api.file` | List with search/filter/pagination — same barrier as `api.count_file` |
 
