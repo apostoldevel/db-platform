@@ -57,7 +57,7 @@ BEGIN
     vHTML := vHTML || E'<div class="report-header report-font-size">\n';
 
     vHTML := vHTML || E'  <div class="text-center">\n';
-    vHTML := vHTML || E'    <h2 class="mb-3">' || Lines[1] || E'</h2>\n';
+    vHTML := vHTML || E'    <h2 class="mb-3">' || ReportEscapeHTML(Lines[1]) || E'</h2>\n';
     vHTML := vHTML || E'  </div>\n';
 
     vHTML := vHTML || E'  <div class="table-responsive">\n';
@@ -92,11 +92,11 @@ BEGIN
       FOR f IN SELECT * FROM all_tab_columns WHERE table_name = 'object' ORDER BY column_id
       LOOP
         vHTML := vHTML || E'        <tr>\n';
-        vHTML := vHTML || format(E'          <th>%s</th>\n', f.column_name);
+        vHTML := vHTML || format(E'          <th>%s</th>\n', ReportEscapeHTML(f.column_name::text));
 
         FOR d IN EXECUTE format('SELECT $1->>%L AS value', f.column_name) USING row_to_json(o)
         LOOP
-          vHTML := vHTML || format(E'          <td>%s</th>\n', d.value);
+          vHTML := vHTML || format(E'          <td>%s</td>\n', ReportEscapeHTML(d.value::text));
         END LOOP;
 
         vHTML := vHTML || E'        </tr>\n';
@@ -141,7 +141,7 @@ WHEN others THEN
 
   PERFORM DoAction(pReady, 'fail');
 
-  vHTML := ReportErrorHTML(ErrorCode, ErrorMessage, vContext);
+  vHTML := ReportErrorHTML(ErrorCode, ReportEscapeHTML(ErrorMessage), ReportEscapeHTML(vContext));
 
   PERFORM SetObjectFile(pReady, null, 'index.html', null, length(vHTML), localtimestamp, vHTML::bytea, encode(digest(vHTML, 'md5'), 'hex'), 'exception', 'data:text/html;base64,');
 END

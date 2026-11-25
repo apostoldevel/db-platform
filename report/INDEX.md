@@ -103,6 +103,7 @@ and update bits and the area of the run itself. A new platform report function o
 |----------|---------|---------|
 | `ReportStyleHTML()` | `text` | CSS for @media print, A4 page layout |
 | `ReportHeadHTML(pTitle)` | `text` | `<head>` with charset, title, styles |
+| `ReportEscapeHTML(pValue)` | `text` | Value escaped for HTML (`& < > " '`); empty for NULL |
 | `ReportErrorHTML(pCode, pMessage, pContext, pLocale)` | `text` | Error page HTML |
 
 ## Events — 9

@@ -50,7 +50,7 @@ The `rpc_object_info` routine:
 - Extracts object UUID from `pForm->'identifier'`
 - Queries the `Object` view
 - Builds an HTML table with Field/Data columns
-- Uses `ReportHeadHTML()`/`ReportStyleHTML()` from the `report` module
+- Uses `ReportHeadHTML()`/`ReportStyleHTML()` from the `report` module; every value printed into the page goes through `ReportEscapeHTML()`
 - Includes error handling with HTML error page
 
 ## REST Routes

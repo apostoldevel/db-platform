@@ -201,9 +201,9 @@ BEGIN
 
     vHTML := vHTML || E'  <div class="text-center">\n';
 
-    vHTML := vHTML || E'    <h2 class="mb-3">' || Lines[1] || E'</h2>\n';
-    vHTML := vHTML || E'    <h4 class="mb-3">' || Lines[2] || E'</h4>\n';
-    vHTML := vHTML || E'    <h4 class="mb-3">' || Lines[3] || E'</h4>\n';
+    vHTML := vHTML || E'    <h2 class="mb-3">' || ReportEscapeHTML(Lines[1]) || E'</h2>\n';
+    vHTML := vHTML || E'    <h4 class="mb-3">' || ReportEscapeHTML(Lines[2]) || E'</h4>\n';
+    vHTML := vHTML || E'    <h4 class="mb-3">' || ReportEscapeHTML(Lines[3]) || E'</h4>\n';
 
     vHTML := vHTML || E'  </div>\n';
 
@@ -258,27 +258,27 @@ BEGIN
 
         vHTML := vHTML || E'        <tr class="text-center">\n';
 
-        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', t.code);
-        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', t.username);
-        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', t.name);
+        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', ReportEscapeHTML(t.code::text));
+        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', ReportEscapeHTML(t.username::text));
+        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', ReportEscapeHTML(t.name::text));
 
         IF t.email_verified THEN
-          vHTML := vHTML || format(E'          <td style="width: 10%%!important; color: green;">%s</td>\n', t.email);
+          vHTML := vHTML || format(E'          <td style="width: 10%%!important; color: green;">%s</td>\n', ReportEscapeHTML(t.email::text));
         ELSE
-          vHTML := vHTML || format(E'          <td style="width: 10%%!important; color: red;">%s</td>\n', t.email);
+          vHTML := vHTML || format(E'          <td style="width: 10%%!important; color: red;">%s</td>\n', ReportEscapeHTML(t.email::text));
         END IF;
 
         IF t.phone_verified THEN
-          vHTML := vHTML || format(E'          <td style="width: 10%%!important; color: green;">%s</td>\n', t.phone);
+          vHTML := vHTML || format(E'          <td style="width: 10%%!important; color: green;">%s</td>\n', ReportEscapeHTML(t.phone::text));
         ELSE
-          vHTML := vHTML || format(E'          <td style="width: 10%%!important; color: red;">%s</td>\n', t.phone);
+          vHTML := vHTML || format(E'          <td style="width: 10%%!important; color: red;">%s</td>\n', ReportEscapeHTML(t.phone::text));
         END IF;
 
-        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', t.description);
-        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', DateToStr(t.created, vFormat));
-        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', DateToStr(t.updated, vFormat));
-        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', t.host);
-        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', t.statustext);
+        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', ReportEscapeHTML(t.description::text));
+        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', ReportEscapeHTML(DateToStr(t.created, vFormat)::text));
+        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', ReportEscapeHTML(DateToStr(t.updated, vFormat)::text));
+        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', ReportEscapeHTML(t.host::text));
+        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', ReportEscapeHTML(t.statustext::text));
 
         vHTML := vHTML || E'        </tr>\n';
 
@@ -307,27 +307,27 @@ BEGIN
 
         vHTML := vHTML || E'        <tr class="text-center">\n';
 
-        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', t.code);
-        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', t.username);
-        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', t.name);
+        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', ReportEscapeHTML(t.code::text));
+        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', ReportEscapeHTML(t.username::text));
+        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', ReportEscapeHTML(t.name::text));
 
         IF t.email_verified THEN
-          vHTML := vHTML || format(E'          <td style="width: 10%%!important; color: green;">%s</td>\n', t.email);
+          vHTML := vHTML || format(E'          <td style="width: 10%%!important; color: green;">%s</td>\n', ReportEscapeHTML(t.email::text));
         ELSE
-          vHTML := vHTML || format(E'          <td style="width: 10%%!important; color: red;">%s</td>\n', t.email);
+          vHTML := vHTML || format(E'          <td style="width: 10%%!important; color: red;">%s</td>\n', ReportEscapeHTML(t.email::text));
         END IF;
 
         IF t.phone_verified THEN
-          vHTML := vHTML || format(E'          <td style="width: 10%%!important; color: green;">%s</td>\n', t.phone);
+          vHTML := vHTML || format(E'          <td style="width: 10%%!important; color: green;">%s</td>\n', ReportEscapeHTML(t.phone::text));
         ELSE
-          vHTML := vHTML || format(E'          <td style="width: 10%%!important; color: red;">%s</td>\n', t.phone);
+          vHTML := vHTML || format(E'          <td style="width: 10%%!important; color: red;">%s</td>\n', ReportEscapeHTML(t.phone::text));
         END IF;
 
-        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', t.description);
-        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', DateToStr(t.created, vFormat));
-        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', DateToStr(t.updated, vFormat));
-        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', t.host);
-        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', t.statustext);
+        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', ReportEscapeHTML(t.description::text));
+        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', ReportEscapeHTML(DateToStr(t.created, vFormat)::text));
+        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', ReportEscapeHTML(DateToStr(t.updated, vFormat)::text));
+        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', ReportEscapeHTML(t.host::text));
+        vHTML := vHTML || format(E'          <td style="width: 10%%!important;">%s</td>\n', ReportEscapeHTML(t.statustext::text));
 
         vHTML := vHTML || E'        </tr>\n';
 
@@ -385,7 +385,7 @@ WHEN others THEN
 
   PERFORM DoAction(pReady, 'fail');
 
-  vHTML := ReportErrorHTML(ErrorCode, ErrorMessage, vContext);
+  vHTML := ReportErrorHTML(ErrorCode, ReportEscapeHTML(ErrorMessage), ReportEscapeHTML(vContext));
 
   PERFORM SetObjectFile(pReady, null, 'index.html', null, length(vHTML), localtimestamp, vHTML::bytea, encode(digest(vHTML, 'md5'), 'hex'), 'exception', 'data:text/html;base64,');
 END

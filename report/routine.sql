@@ -524,6 +524,24 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- FUNCTION ReportEscapeHTML ---------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Escape a value for HTML text or a quoted attribute: & < > " ' become entities.
+ * @param {text} pValue - Value to print into a report page
+ * @return {text} - Escaped value; an empty string for NULL
+ * @since 1.2.44
+ */
+CREATE OR REPLACE FUNCTION ReportEscapeHTML (
+  pValue    text
+) RETURNS   text
+AS $$
+  SELECT replace(replace(replace(replace(replace(coalesce(pValue, ''),
+           '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '"', '&quot;'), '''', '&#39;');
+$$ LANGUAGE sql IMMUTABLE
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- FUNCTION ReportErrorHTML ----------------------------------------------------
 --------------------------------------------------------------------------------
 /**
