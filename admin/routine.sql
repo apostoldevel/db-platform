@@ -114,7 +114,7 @@ $$ LANGUAGE plpgsql
  * @param {bool} pPhoneVerified - Whether the phone is verified
  * @param {text} pPicture - URL to user avatar/picture
  * @return {boolean} true if a row was updated
- * @throws ReadOnlyError - When the account is read-only and the call changes its name or picture (not on a kernel connection)
+ * @throws ReadOnlyError - When the account is read-only and the call changes its name or picture to a different value (not on a kernel connection)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION UpdateProfile (
@@ -134,9 +134,19 @@ AS $$
 BEGIN
   -- The name and the picture of a read-only account stay as they are, as its
   -- other data do in UpdateUser; the locale, area and interface may change.
+  -- A value equal to the stored one is no change: a form that sends the whole
+  -- profile back with a new locale passes.
   IF session_user <> 'kernel'
      AND num_nonnulls(pFamilyName, pGivenName, pPatronymicName, pPicture) > 0
-     AND coalesce((SELECT readonly FROM db.user WHERE id = pUserId AND type = 'U'), false) THEN
+     AND coalesce((SELECT readonly FROM db.user WHERE id = pUserId AND type = 'U'), false)
+     AND EXISTS (
+       SELECT FROM db.profile p
+        WHERE p.userid = pUserId AND p.scope = pScope
+          AND (coalesce(pFamilyName, p.family_name) IS DISTINCT FROM p.family_name
+            OR coalesce(pGivenName, p.given_name) IS DISTINCT FROM p.given_name
+            OR coalesce(pPatronymicName, p.patronymic_name) IS DISTINCT FROM p.patronymic_name
+            OR coalesce(pPicture, p.picture) IS DISTINCT FROM p.picture)
+     ) THEN
     PERFORM ReadOnlyError();
   END IF;
 
