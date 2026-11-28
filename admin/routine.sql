@@ -114,7 +114,7 @@ $$ LANGUAGE plpgsql
  * @param {bool} pPhoneVerified - Whether the phone is verified
  * @param {text} pPicture - URL to user avatar/picture
  * @return {boolean} true if a row was updated
- * @throws ReadOnlyError - When the account is read-only and the call changes its name or picture to a different value (not on a kernel connection)
+ * @throws ReadOnlyError - When the account is read-only or belongs to an OAuth 2.0 client and the call changes its name or picture to a different value (not on a kernel connection)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION UpdateProfile (
@@ -132,13 +132,13 @@ CREATE OR REPLACE FUNCTION UpdateProfile (
 ) RETURNS           boolean
 AS $$
 BEGIN
-  -- The name and the picture of a read-only account stay as they are, as its
-  -- other data do in UpdateUser; the locale, area and interface may change.
-  -- A value equal to the stored one is no change: a form that sends the whole
-  -- profile back with a new locale passes.
+  -- The name and the picture of a read-only account, and of the account of an
+  -- OAuth 2.0 client, stay as they are, as its other data do in UpdateUser; the
+  -- locale, area and interface may change. A value equal to the stored one is
+  -- no change: a form that sends the whole profile back with a new locale passes.
   IF session_user <> 'kernel'
      AND num_nonnulls(pFamilyName, pGivenName, pPatronymicName, pPicture) > 0
-     AND coalesce((SELECT readonly FROM db.user WHERE id = pUserId AND type = 'U'), false)
+     AND (coalesce((SELECT readonly FROM db.user WHERE id = pUserId AND type = 'U'), false) OR IsOAuth2ClientUser(pUserId))
      AND EXISTS (
        SELECT FROM db.profile p
         WHERE p.userid = pUserId AND p.scope = pScope
@@ -3664,6 +3664,38 @@ $$ LANGUAGE sql STABLE
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- FUNCTION IsOAuth2ClientUser -------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Tells the account of an OAuth 2.0 client from every other account.
+ *
+ * A client signs in with the client_credentials grant as the user whose username
+ * is its client_id (oauth2.audience.code) and whose password is its secret. Such an
+ * account belongs to the client registry, not to a person: a change of its username
+ * or password makes the client unable to sign in, a change of its other data is
+ * seen by every session of that client.
+ *
+ * The username is compared without regard to case, as Login compares it.
+ *
+ * @param {uuid} pUserId - User identifier
+ * @return {boolean} - true for the account of an OAuth 2.0 client; false (never NULL) otherwise
+ * @see UpdateUser, UpdateProfile
+ * @since 1.2.45
+ */
+CREATE OR REPLACE FUNCTION IsOAuth2ClientUser (
+  pUserId       uuid
+) RETURNS       boolean
+AS $$
+  SELECT EXISTS (SELECT 1
+                   FROM db.user u
+                        INNER JOIN oauth2.audience a ON lower(a.code) = lower(u.username)
+                  WHERE u.id = pUserId
+                    AND u.type = 'U');
+$$ LANGUAGE sql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- FUNCTION IsPublicClientSession ----------------------------------------------
 --------------------------------------------------------------------------------
 /**
@@ -4147,6 +4179,7 @@ $$ LANGUAGE plpgsql
  * @throws UserNotFound if user does not exist
  * @throws ACCESS_DENIED if caller lacks update permission
  * @throws ClearFieldError if pName or pEmail is '' and the account holds a value (ERR-400-054)
+ * @throws ReadOnlyError if the account is read-only or belongs to an OAuth 2.0 client (not on a kernel connection)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION UpdateUser (
@@ -4176,7 +4209,9 @@ BEGIN
       END IF;
     END IF;
 
-    IF r.readonly THEN
+    -- The account of an OAuth 2.0 client is changed through its audience only:
+    -- its username and password are the client_id and the secret.
+    IF r.readonly OR IsOAuth2ClientUser(pId) THEN
       PERFORM ReadOnlyError();
     END IF;
   END IF;
@@ -4537,6 +4572,7 @@ $$ LANGUAGE plpgsql
  * @param {text} pPassword - New password in plain text
  * @return {void}
  * @throws ACCESS_DENIED if caller lacks set password permission
+ * @throws ReadOnlyError if the account is read-only, or belongs to an OAuth 2.0 client and already has a password (not on a kernel connection)
  * @throws UserPasswordChange if user is not allowed to change own password
  * @since 1.0.0
  */
@@ -4552,7 +4588,7 @@ DECLARE
 BEGIN
   uUserId := current_userid();
 
-  SELECT username, passwordchange, passwordnotchange, readonly INTO r FROM db.user WHERE id = pId AND type = 'U';
+  SELECT username, passwordchange, passwordnotchange, readonly, pswhash INTO r FROM db.user WHERE id = pId AND type = 'U';
 
   IF session_user <> 'kernel' THEN
     IF pId <> uUserId THEN
@@ -4561,7 +4597,9 @@ BEGIN
       END IF;
     END IF;
 
-    IF r.readonly THEN
+    -- The password of an OAuth 2.0 client account is the client secret: it is
+    -- set once, when CreateUser makes the account, and is not changed after.
+    IF r.readonly OR (r.pswhash IS NOT NULL AND IsOAuth2ClientUser(pId)) THEN
       PERFORM ReadOnlyError();
     END IF;
   END IF;

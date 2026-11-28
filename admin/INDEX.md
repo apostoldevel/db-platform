@@ -143,6 +143,8 @@ User management, authentication, authorization, sessions, and access control. Th
 
 `IsPublicClientSession(pSession)` (1.2.39) — true for a session issued to a public application (`oauth2.application` type `W` web or `N` native) and for a session of any audience whose owner is the user of such a client; false, never `NULL`, for every other one. Two places use the predicate and must agree: `SubstituteUser` (a session of a public client goes only to `apibot` or back to its own owner) and the gates of `api.send_message` / `send_mail` / `send_sms` / `send_push` / `send_push_data` (see [document](../entity/object/document/INDEX.md): such a session sends only as a member of group `message`).
 
+`IsOAuth2ClientUser(uuid)` (1.2.45) — true for the account an OAuth 2.0 client signs in as (its username is an `oauth2.audience.code`, compared without regard to case); false, never `NULL`, for every other one. For any caller but a kernel connection, `UpdateUser` refuses such an account whole and `UpdateProfile` refuses its name and picture (`ERR-400-052`, as for a read-only account), and `SetPassword` refuses it once it has a password (the first one is set by `CreateUser`). The platform administrator is refused too: the account mirrors its audience.
+
 `EnterSystemContext` / `LeaveSystemContext` are a pair: server-side code that must
 act with more authority than its caller signs in as the system client, substitutes
 a user, and hands everything back. Restoring is the caller's job and belongs in an
