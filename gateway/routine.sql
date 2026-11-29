@@ -256,6 +256,7 @@ BEGIN
   PERFORM RegisterRouteGuard('me/event-log', 'GuardSession', ARRAY['GET']);
   PERFORM RegisterRouteGuard('messages', 'GuardSession', ARRAY['GET', 'PATCH', 'POST']);
   PERFORM RegisterRouteGuard('methods', 'GuardAdministrator', ARRAY['DELETE', 'GET', 'PATCH', 'POST', 'PUT']);
+  PERFORM RegisterRouteGuard('notices', 'GuardSession', ARRAY['GET', 'POST']);
   PERFORM RegisterRouteGuard('notifications', 'GuardSession', ARRAY['GET']);
   PERFORM RegisterRouteGuard('objects', 'GuardSession', ARRAY['DELETE', 'GET', 'POST', 'PUT']);
   PERFORM RegisterRouteGuard('observer', 'GuardSession', ARRAY['GET']);
@@ -575,7 +576,13 @@ $$ LANGUAGE plpgsql
  *        uuid, set_session_oper_date by timestamptz, set_session_area by uuid —
  *        by code through set_session_area_by_code). list_listener and
  *        get_listener show every session's subscriptions with their codes and
- *        are an administrator's; a user reads list_my_listener. A
+ *        are an administrator's; a user reads list_my_listener. The notice
+ *        functions are a session's: api.notice shows only the caller's own
+ *        notices and MarkNotice marks only those; mark_notice has no
+ *        default, so "mark all" is a call with an explicit {"id": null}.
+ *        set_user_profile changes any
+ *        user's profile and is an administrator's; a user changes their own
+ *        through set_my_profile, which takes no user identifier. A
  *        configuration opens its own functions itself. The entity
  *        document/reference api functions are opened here as well: the job
  *        family for the go-platform job module (its routes are GuardSession),
@@ -775,6 +782,10 @@ BEGIN
       ('my_notification(timestamp with time zone)', 'session'),
       ('get_my_notification(uuid)', 'session'),
       ('count_my_notification(jsonb, jsonb)', 'session'),
+      ('count_notice(jsonb,jsonb)', 'session'),
+      ('list_notice(jsonb,jsonb,integer,integer,jsonb)', 'session'),
+      ('mark_notice(uuid)', 'session'),
+      ('set_my_profile(text,text,text,text)', 'session'),
       ('list_my_notification(jsonb, jsonb, integer, integer, jsonb)', 'session'),
       ('list_notification(jsonb,jsonb,integer,integer,jsonb)', 'administrator'),
       ('list_object(jsonb,jsonb,integer,integer,jsonb)', 'session'),

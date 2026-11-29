@@ -13,6 +13,9 @@
 \echo [M] call api.sql
 \ir api.sql
 
+\echo [M] call profile.sql
+\ir profile.sql
+
 \echo [M] call rest.sql
 \ir rest.sql
 
