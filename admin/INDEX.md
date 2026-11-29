@@ -36,7 +36,7 @@ User management, authentication, authorization, sessions, and access control. Th
 | `db.recovery_ticket` | Recovery and registration-code tickets | `ticket uuid PK`, `userId uuid`, `securityAnswer text`, `type char` (`R` recovery, `V` registration code), validity set by the issuer |
 | `db.auth` | External auth records | PK(`userId`, `audience`), `code text` (external user ID) |
 | `db.iptable` | IP whitelist/blacklist | `id serial PK`, `type char` (A=allow/D=deny), `userid uuid FK`, `addr inet`, `range int` |
-| `db.oauth2` | OAuth2 authorization params | `id bigserial PK`, `audience int FK`, `scopes text[]`, `access_type text` (online/offline), `redirect_uri text` |
+| `db.oauth2` | OAuth2 authorization params | `id bigserial PK`, `audience int FK`, `scopes text[]`, `access_type text` (online/offline), `redirect_uri text`, `code_challenge text` (PKCE S256, 1.2.46) |
 | `db.oauth2_consent` | User consent granted to an OAuth2 client | `id bigserial PK`, `userid uuid FK`, `audience int FK`, `scopes text[]`, `revoked timestamptz`, UNIQUE(`userid`,`audience`) |
 | `db.token_header` | Token headers | `id bigserial PK`, `oauth2 bigint FK`, `session varchar(40)`, `salt text`, `agent text`, `host inet` |
 | `db.token` | Tokens | `id bigserial PK`, `header bigint FK`, `type char` (C=code/A=access/R=refresh/I=id), `token text`, `hash varchar(40)`, validity range |

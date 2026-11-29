@@ -690,6 +690,7 @@ $$ LANGUAGE plpgsql
  * @param {inet} pHost - Client IP address
  * @param {boolean} pConsent - true when the user has just answered the consent screen; records the consent and proceeds
  * @param {integer} pMaxAge - OpenID Connect max_age: refuse with login_required when the session was authenticated longer ago than this many seconds
+ * @param {text} pCodeChallenge - PKCE code challenge (RFC 7636, method S256; the caller refuses any other method); bound to the code, daemon.token then requires the matching code_verifier
  * @return {json} - {"code": ..., "state": ...} on success, or error object on failure
  * @see daemon.token, daemon.authorize, CheckOAuth2Consent, SetOAuth2Consent, GetInternalAudience
  * @since 1.2.11
@@ -704,11 +705,14 @@ CREATE OR REPLACE FUNCTION daemon.authorization_code (
   pAgent        text DEFAULT null,
   pHost         inet DEFAULT null,
   pConsent      boolean DEFAULT false,
-  pMaxAge       integer DEFAULT null
+  pMaxAge       integer DEFAULT null,
+  pCodeChallenge text DEFAULT null
 ) RETURNS       json
 AS $$
 DECLARE
   result        jsonb;
+
+  bPublicClient boolean;
 
   uUserId       uuid;
 
@@ -746,6 +750,15 @@ BEGIN
 
   IF NULLIF(pRedirectURI, '') IS NULL THEN
     RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_request', 'message', 'Missing parameter: redirect_uri'));
+  END IF;
+
+  -- PKCE (RFC 7636). The only method is S256, and the caller refuses every other
+  -- one before it gets here, so the method itself is not passed. An S256 challenge
+  -- is the BASE64URL of a SHA-256 digest without padding: 43 characters.
+  pCodeChallenge := NULLIF(pCodeChallenge, '');
+
+  IF pCodeChallenge IS NOT NULL AND pCodeChallenge !~ '^[A-Za-z0-9_-]{43}$' THEN
+    RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_request', 'message', 'Invalid parameter: code_challenge'));
   END IF;
 
   pAccessType := coalesce(pAccessType, 'online');
@@ -801,13 +814,20 @@ BEGIN
   -- it signs in as the requesting client with that client's own secret, which is
   -- possible there and not here, because the caller is a browser that cannot hold
   -- one.
-  SELECT p.type INTO vApplicationType
+  SELECT p.type, a.public_client INTO vApplicationType, bPublicClient
     FROM oauth2.audience a
          INNER JOIN oauth2.application p ON p.id = a.application
    WHERE a.id = nAudience;
 
   IF coalesce(vApplicationType, 'S') NOT IN ('W', 'N') THEN
     RETURN json_build_object('error', json_build_object('code', 401, 'error', 'unauthorized_client', 'message', 'The client is not authorized to obtain an authorization code.'));
+  END IF;
+
+  -- A public client redeems the code without a secret, so the code alone must not
+  -- be enough: daemon.token asks it for the verifier. Refused here as well, so that
+  -- no code is issued that the client could never redeem.
+  IF coalesce(bPublicClient, false) AND pCodeChallenge IS NULL THEN
+    RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_request', 'message', 'PKCE is required for this client: missing parameter code_challenge.'));
   END IF;
 
   -- The consent gate needs its table. Without this check a database updated with
@@ -908,6 +928,10 @@ BEGIN
 
   nOAuth2 := CreateOAuth2(nAudience, arScopes, pAccessType, pRedirectURI, pState);
 
+  IF pCodeChallenge IS NOT NULL THEN
+    UPDATE db.oauth2 SET code_challenge = pCodeChallenge WHERE id = nOAuth2;
+  END IF;
+
   vSession := GetSession(uUserId, nOAuth2, pAgent, pHost, true, false);
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(GetErrorMessage());
@@ -971,8 +995,8 @@ $$ LANGUAGE plpgsql
 /**
  * @brief Exchange an authorization code, credentials, or refresh token for an access token (OAuth 2.0 token endpoint).
  * @param {text} pClientId - OAuth 2.0 client identifier (oauth2.audience.code)
- * @param {text} pSecret - OAuth 2.0 client secret
- * @param {jsonb} pPayload - Grant-specific payload (grant_type, code, username/password, refresh_token, etc.)
+ * @param {text} pSecret - OAuth 2.0 client secret; may be empty for a public client (oauth2.audience.public_client), which is then limited to authorization_code with PKCE and refresh_token
+ * @param {jsonb} pPayload - Grant-specific payload (grant_type, code, code_verifier, username/password, refresh_token, etc.)
  * @param {text} pAgent - HTTP User-Agent string
  * @param {inet} pHost - Client IP address
  * @return {json} - Token response on success, or error object on failure
@@ -995,6 +1019,11 @@ DECLARE
   nAudience             integer;
   nCodeAudience         integer;
   nOauth2               bigint;
+
+  bPublicClient         boolean;
+
+  code_verifier         text;
+  vCodeChallenge        text;
 
   grant_type            text;
   response_type         text;
@@ -1043,6 +1072,12 @@ BEGIN
   END IF;
 
   IF grant_type = 'urn:ietf:params:oauth:grant-type:jwt-bearer' THEN
+    -- The grant does not rest on the client, but a public client is limited to
+    -- the code exchange and the refresh below, whatever grant it names.
+    IF EXISTS (SELECT FROM oauth2.audience a WHERE a.code = pClientId AND a.public_client) THEN
+      RETURN json_build_object('error', json_build_object('code', 400, 'error', 'unauthorized_client', 'message', 'The grant type is not allowed for this client.'));
+    END IF;
+
     assertion := pPayload->>'assertion';
     scope := pPayload->>'scope';
 
@@ -1064,18 +1099,37 @@ BEGIN
     RETURN daemon.login(assertion, pAgent, pHost, scope);
   END IF;
 
-  SELECT a.id INTO nAudience FROM oauth2.audience a WHERE a.code = pClientId;
+  SELECT a.id, a.public_client INTO nAudience, bPublicClient FROM oauth2.audience a WHERE a.code = pClientId;
 
   IF NOT FOUND THEN
     RETURN json_build_object('error', json_build_object('code', 401, 'error', 'invalid_client', 'message', 'The OAuth 2.0 client was not FOUND.'));
   END IF;
 
-  SELECT (hash = crypt(pSecret, hash)) INTO passed
-    FROM oauth2.audience
-   WHERE id = nAudience;
+  bPublicClient := coalesce(bPublicClient, false);
 
-  IF NOT coalesce(passed, false) THEN
-    RETURN json_build_object('error', json_build_object('code', 401, 'error', 'unauthorized_client', 'message', 'The client is not authorized.'));
+  -- A public client (RFC 6749 §2.1) is not authenticated by a secret: it runs on
+  -- the user's device and cannot keep one. The audience secret, which also signs
+  -- the client's tokens, stays on the server and is never given to it. It is
+  -- therefore limited to the grants that do not rest on the secret — exchanging a
+  -- code it proves with PKCE, and refreshing the tokens that exchange gave it. A
+  -- secret it does send is still checked, but does not widen that list.
+  IF bPublicClient AND grant_type NOT IN ('authorization_code', 'refresh_token') THEN
+    RETURN json_build_object('error', json_build_object('code', 400, 'error', 'unauthorized_client', 'message', 'The grant type is not allowed for this client.'));
+  END IF;
+
+  IF NULLIF(pSecret, '') IS NULL AND NOT bPublicClient THEN
+    -- The answer the HTTP front gives a confidential client that sent no secret.
+    RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_request', 'message', 'Parameter value client_secret cannot be empty.'));
+  END IF;
+
+  IF NULLIF(pSecret, '') IS NOT NULL THEN
+    SELECT (hash = crypt(pSecret, hash)) INTO passed
+      FROM oauth2.audience
+     WHERE id = nAudience;
+
+    IF NOT coalesce(passed, false) THEN
+      RETURN json_build_object('error', json_build_object('code', 401, 'error', 'unauthorized_client', 'message', 'The client is not authorized.'));
+    END IF;
   END IF;
 
   PERFORM SetOAuth2ClientId(pClientId);
@@ -1108,7 +1162,7 @@ BEGIN
       RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_grant', 'message', 'Malformed auth code.'));
     END IF;
 
-    SELECT a.audience, a.redirect_uri INTO nCodeAudience, vRedirectURI FROM db.oauth2 a WHERE id = nOauth2;
+    SELECT a.audience, a.redirect_uri, a.code_challenge INTO nCodeAudience, vRedirectURI, vCodeChallenge FROM db.oauth2 a WHERE id = nOauth2;
 
     IF NOT FOUND THEN
       RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_request', 'message', 'The OAuth 2.0 params was not FOUND.'));
@@ -1121,6 +1175,29 @@ BEGIN
 
     IF vRedirectURI != redirect_uri THEN
       RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_grant', 'message', 'Redirect URI mismatch.'));
+    END IF;
+
+    -- PKCE (RFC 7636 §4.6). A code issued with a challenge is redeemed only with the
+    -- verifier that produced it. A verifier sent for a code issued without one is
+    -- refused too: accepting it would let a request that lost its challenge on the
+    -- way pass as protected. A public client has no other proof, so its code must
+    -- carry a challenge.
+    code_verifier := NULLIF(pPayload->>'code_verifier', '');
+
+    IF vCodeChallenge IS NULL THEN
+      IF code_verifier IS NOT NULL OR bPublicClient THEN
+        RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_grant', 'message', 'PKCE verification failed.'));
+      END IF;
+    ELSE
+      -- §4.1: 43 to 128 characters of [A-Z] [a-z] [0-9] "-" "." "_" "~".
+      IF code_verifier IS NULL OR code_verifier !~ '^[A-Za-z0-9._~-]{43,128}$' THEN
+        RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_grant', 'message', 'PKCE verification failed.'));
+      END IF;
+
+      -- §4.2, S256: BASE64URL-ENCODE(SHA256(ASCII(code_verifier))).
+      IF url_encode(digest(convert_to(code_verifier, 'UTF8'), 'sha256')) IS DISTINCT FROM vCodeChallenge THEN
+        RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_grant', 'message', 'PKCE verification failed.'));
+      END IF;
     END IF;
 
     RETURN CreateToken(nAudience, auth_code);

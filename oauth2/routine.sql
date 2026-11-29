@@ -394,6 +394,47 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, public, pg_temp;
 
 --------------------------------------------------------------------------------
+-- SetAudiencePublicClient -----------------------------------------------------
+--------------------------------------------------------------------------------
+
+/**
+ * @brief Mark an OAuth 2.0 client of an internal provider as public, or clear the mark.
+ *
+ * A public client (RFC 6749 §2.1) is not authenticated by its secret: daemon.token
+ * then lets it exchange an authorization code issued with PKCE and refresh its
+ * tokens without a secret, and refuses it every other grant. The client_id and the
+ * stored secret do not change. The secret also signs the client's tokens: it must
+ * never be shipped inside the application. A client whose secret has been shipped
+ * needs a new one before it is marked public.
+ *
+ * @param {text} pCode - Client identifier (client_id) of an internal provider
+ * @param {boolean} pPublic - true to mark the client public, false to clear the mark
+ * @return {boolean} - true when the client was found and updated
+ * @throws AccessDenied - When the caller is not an administrator
+ * @see CreateAudience, GetInternalAudience, daemon.token
+ * @since 1.2.46
+ */
+CREATE OR REPLACE FUNCTION SetAudiencePublicClient (
+  pCode         text,
+  pPublic       boolean DEFAULT true
+) RETURNS       boolean
+AS $$
+BEGIN
+  IF session_user <> 'kernel' THEN
+    IF NOT IsUserRole(GetGroup('administrator')) THEN
+      PERFORM AccessDenied();
+    END IF;
+  END IF;
+
+  UPDATE oauth2.audience SET public_client = coalesce(pPublic, false) WHERE id = GetInternalAudience(pCode);
+
+  RETURN FOUND;
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, public, pg_temp;
+
+--------------------------------------------------------------------------------
 -- FUNCTION GetAudience --------------------------------------------------------
 --------------------------------------------------------------------------------
 

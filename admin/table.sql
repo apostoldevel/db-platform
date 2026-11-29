@@ -800,6 +800,7 @@ CREATE TABLE db.oauth2 (
     access_type     text NOT NULL DEFAULT 'online',
     redirect_uri    text,
     state           text,
+    code_challenge  text,
     CHECK (access_type IN ('online', 'offline'))
 );
 
@@ -811,6 +812,7 @@ COMMENT ON COLUMN db.oauth2.scopes IS 'Requested scope codes array.';
 COMMENT ON COLUMN db.oauth2.access_type IS 'Access type: online (no refresh token) or offline (with refresh token).';
 COMMENT ON COLUMN db.oauth2.redirect_uri IS 'OAuth 2.0 redirect URI for the authorization flow.';
 COMMENT ON COLUMN db.oauth2.state IS 'Opaque state parameter passed through the authorization flow.';
+COMMENT ON COLUMN db.oauth2.code_challenge IS 'PKCE code challenge (RFC 7636, method S256): BASE64URL(SHA-256(code_verifier)). NULL when the authorization request carried none.';
 
 CREATE INDEX ON db.oauth2 (audience);
 

@@ -42,7 +42,7 @@ None.
 | `daemon.session_close(pToken, pCloseAll, pMessage)` | `json` | Close session(s); pCloseAll closes all user sessions |
 | `daemon.session_revoke(pToken, pTokenTypeHint)` | `json` | RFC 7009 revocation (1.2.32): an access, refresh or id token found live by its hash (a rotated refresh token inside `RefreshTokenReuseWindow` too) closes its session via `SessionClose` — no ACL check, the right to revoke is holding the token → `{"revoked": true}`; not found → `{"revoked": false}`, no error; a session `SessionClose` does not close → an error object, the token is not reported revoked; the hint is not used |
 | `daemon.authorize(pSession, pAgent, pHost)` | `json` | Authorize session code → access token + expiry |
-| `daemon.authorization_code(pSession, pClientId, pRedirectURI, pScope, pState, pAccessType, pAgent, pHost, pConsent, pMaxAge)` | `json` | Issue an authorization code to a client for an already signed-in user (GET `/oauth2/authorize` with a live session). Internal providers only, only for clients whose application is of type `'W'`/`'N'` (a service client has no browser) — otherwise `unauthorized_client` — and only when the user's consent covers the requested scopes, otherwise `consent_required`. `pConsent := true` records the consent answered on the consent screen |
+| `daemon.authorization_code(pSession, pClientId, pRedirectURI, pScope, pState, pAccessType, pAgent, pHost, pConsent, pMaxAge, pCodeChallenge)` | `json` | Issue an authorization code to a client for an already signed-in user (GET `/oauth2/authorize` with a live session). Internal providers only, only for clients whose application is of type `'W'`/`'N'` (a service client has no browser) — otherwise `unauthorized_client` — and only when the user's consent covers the requested scopes, otherwise `consent_required`. `pConsent := true` records the consent answered on the consent screen. `pCodeChallenge` (1.2.46, default `NULL`) — the PKCE S256 challenge (43 base64url characters, else `invalid_request`), stored in `db.oauth2.code_challenge`; a client flagged `public_client` is refused a code without one (`invalid_request`). The method is checked by the caller: only S256 exists |
 | `daemon.login(pToken, pAgent, pHost, pScope)` | `json` | OAuth2 JWT Bearer login for an external provider; claim names come from `oauth2.provider_claim` (no rule = OpenID Connect names), auto-creates user/profile. Links to an existing account by e-mail only where the provider confirmed the address |
 
 ### OAuth2 Token Endpoint
@@ -60,6 +60,14 @@ Core OAuth2 token endpoint supporting 7 grant types:
 | `client_credentials` | Service account authentication |
 | `urn:ietf:params:oauth:grant-type:jwt-bearer` | JWT bearer assertion |
 | `urn:ietf:params:oauth:grant-type:token-exchange` | Token exchange with subject token |
+
+**Client authentication (1.2.46).** An empty `pSecret` is `400 invalid_request` for a client without `oauth2.audience.public_client`;
+a wrong one — `401 unauthorized_client`. A client flagged public may omit the secret (one it sends is still checked) and is limited
+to `authorization_code` and `refresh_token`; every other grant, JWT bearer included, is `400 unauthorized_client`.
+
+**PKCE (RFC 7636, S256).** `authorization_code` reads `code_verifier` from `pPayload`. A code issued with a challenge needs a verifier
+of 43–128 characters `[A-Za-z0-9._~-]` whose `BASE64URL(SHA-256)` equals it; a verifier for a code issued without a challenge, and
+a code without a challenge redeemed by a public client, are refused too — all `400 invalid_grant`.
 
 ### API Fetch Methods
 

@@ -25,7 +25,7 @@ OAuth2 infrastructure for client/audience management. Stores providers, applicat
 | `oauth2.application` | Application types | `id serial PK`, `type char` (S=Service/W=Web/N=Native), `code text` |
 | `oauth2.issuer` | Token issuers | `id serial PK`, `provider int FK`, `code text UNIQUE(provider,code)` |
 | `oauth2.algorithm` | Hashing algorithms | `id serial PK`, `code text` (HS256, etc.), `name text` (pgcrypto name) |
-| `oauth2.audience` | OAuth2 clients | `id serial PK`, `provider int FK`, `application int FK`, `algorithm int`, `code text`, `secret text`, `hash text` |
+| `oauth2.audience` | OAuth2 clients | `id serial PK`, `provider int FK`, `application int FK`, `algorithm int`, `code text`, `secret text`, `hash text`, `public_client boolean` (1.2.46: not authenticated by its secret — see `daemon.token`; not the same notion as `IsPublicClientSession`, which reads the application type) |
 | `oauth2.provider_claim` | Claim mapping for an external provider (no row = OpenID Connect names) | `provider int PK FK`, `claims jsonb`, `email_trusted boolean`, `updated timestamptz` |
 
 ## Views
@@ -63,6 +63,7 @@ OAuth2 infrastructure for client/audience management. Stores providers, applicat
 | `CreateAudience(pProvider, pApplication, pAlgorithm, pCode, pSecret, pName)` | `integer` | Create audience (hashes secret with md5 salt) |
 | `GetAudience(pCode)` | `integer` | Lookup ID by code |
 | `GetInternalAudience(pCode)` | `integer` | Lookup ID by code, internal providers only — `oauth2.audience` is unique by (provider, code) |
+| `SetAudiencePublicClient(pCode, pPublic DEFAULT true)` | `boolean` | Set or clear `public_client` of an internal provider's client; administrator or kernel; true when found (1.2.46) |
 | `GetAudienceCode(pId)` | `text` | Lookup code by ID |
 
 All Add/Create functions require `administrator` role or `kernel` session_user.

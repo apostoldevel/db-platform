@@ -106,7 +106,8 @@ CREATE TABLE oauth2.audience (
     code        text NOT NULL,
     secret      text NOT NULL,
     hash        text NOT NULL,
-    name        text
+    name        text,
+    public_client boolean NOT NULL DEFAULT false
 );
 
 COMMENT ON TABLE oauth2.audience IS 'JWT audience (OAuth 2.0 client credentials). Binds a provider and application together with a client_id/client_secret pair.';
@@ -119,6 +120,7 @@ COMMENT ON COLUMN oauth2.audience.code IS 'Client identifier (client_id), unique
 COMMENT ON COLUMN oauth2.audience.secret IS 'Client secret in plain text (used for token signing/verification).';
 COMMENT ON COLUMN oauth2.audience.hash IS 'Bcrypt/md5-crypt hash of the secret for credential verification.';
 COMMENT ON COLUMN oauth2.audience.name IS 'Human-readable display name.';
+COMMENT ON COLUMN oauth2.audience.public_client IS 'Public client (RFC 6749 §2.1): not authenticated by its secret. Such a client exchanges an authorization code only with PKCE and refreshes tokens; every other grant is refused to it.';
 
 CREATE UNIQUE INDEX ON oauth2.audience (provider, code);
 
