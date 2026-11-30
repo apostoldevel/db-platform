@@ -1066,6 +1066,7 @@ DECLARE
   bEnabled          boolean;
   bRegistration     boolean;
   bComplete         boolean;
+  bPhoneOccupied    boolean;
 
   jRegistration     jsonb;
   jDocuments        jsonb;
@@ -1100,6 +1101,9 @@ DECLARE
   vCode             text;
 
   vContext          text;
+  vConstraint       text;
+  vSchema           text;
+  vTable            text;
 
   ErrorCode         int;
   ErrorMessage      text;
@@ -1287,22 +1291,27 @@ BEGIN
 
       vPhone := pgp_sym_decrypt(r.registration_phone, vAuthSession);
 
-      -- A previous completion may have registered this number while the
-      -- documents were being read. Only a verified profile in this scope fits.
-      SELECT array_agg(id) INTO arUsers
-        FROM (SELECT u.id FROM db.user u
-              JOIN db.profile p ON p.userid = u.id AND p.scope = uScope AND p.phone_verified
-             WHERE u.type = 'U' AND u.phone = vPhone
-             ORDER BY u.id FOR UPDATE OF u, p) AS matches;
-
-      IF cardinality(arUsers) > 1 THEN
-        PERFORM SignOut(vSystemSession);
-        RETURN json_build_object('code', 403, 'body', json_build_object('error', 'access_denied', 'error_description', 'The user could not be signed in to this client.'));
+      -- The unique phone key covers all accounts, regardless of profile.
+      bPhoneOccupied := EXISTS (SELECT FROM db.user WHERE phone = vPhone);
+      IF NOT bPhoneOccupied THEN
+        BEGIN
+          uUserId := kernel.ChallengeRegistration(vPhone, jRegistration->'name', nullif(jRegistration->>'email', ''), arConsents, pHost, pAgent);
+        EXCEPTION
+          WHEN unique_violation THEN
+            GET STACKED DIAGNOSTICS vSchema = SCHEMA_NAME, vTable = TABLE_NAME, vConstraint = CONSTRAINT_NAME;
+            -- Another writer can claim the phone without the challenge lock.
+            -- Its insert may conflict on another key before the phone index.
+            bPhoneOccupied := (vSchema = 'db' AND vTable = 'user' AND vConstraint = 'user_phone_idx')
+                              OR EXISTS (SELECT FROM db.user WHERE phone = vPhone);
+            IF NOT bPhoneOccupied THEN
+              RAISE;
+            END IF;
+        END;
       END IF;
 
-      uUserId := arUsers[1];
-      IF uUserId IS NULL THEN
-        uUserId := kernel.ChallengeRegistration(vPhone, jRegistration->'name', nullif(jRegistration->>'email', ''), arConsents, pHost, pAgent);
+      IF bPhoneOccupied THEN
+        PERFORM SignOut(vSystemSession);
+        RETURN json_build_object('code', 403, 'body', json_build_object('error', 'access_denied', 'error_description', 'The user could not be signed in to this client.'));
       END IF;
 
       -- Lock the account before marking its profile. A changed or absent
