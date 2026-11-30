@@ -990,6 +990,31 @@ $$ LANGUAGE plpgsql
   SET search_path = kernel, public, pg_temp;
 
 --------------------------------------------------------------------------------
+-- ChallengeRegistrationPhoneOccupied -----------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Check whether an account holds the canonical registration phone.
+ * @param {text} pPhone - Validated ASCII digits from the registration challenge
+ * @return {boolean} true when any account holds the number
+ * @since 1.2.49
+ */
+CREATE OR REPLACE FUNCTION kernel.ChallengeRegistrationPhoneOccupied (
+  pPhone    text
+) RETURNS   boolean
+AS $$
+  SELECT CASE
+    WHEN EXISTS (SELECT FROM db.user WHERE phone = pPhone) THEN true
+    -- Keep the same ASCII digits as TrimPhone without validating stored values.
+    ELSE EXISTS (
+      SELECT FROM db.user
+       WHERE phone IS NOT NULL
+         AND regexp_replace(phone COLLATE "C", '[^0-9]', '', 'g') = pPhone
+    )
+  END;
+$$ LANGUAGE sql STABLE
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- daemon.authorization_challenge ----------------------------------------------
 --------------------------------------------------------------------------------
 /**
@@ -1291,8 +1316,7 @@ BEGIN
 
       vPhone := pgp_sym_decrypt(r.registration_phone, vAuthSession);
 
-      -- The unique phone key covers all accounts, regardless of profile.
-      bPhoneOccupied := EXISTS (SELECT FROM db.user WHERE phone = vPhone);
+      bPhoneOccupied := kernel.ChallengeRegistrationPhoneOccupied(vPhone);
       IF NOT bPhoneOccupied THEN
         BEGIN
           uUserId := kernel.ChallengeRegistration(vPhone, jRegistration->'name', nullif(jRegistration->>'email', ''), arConsents, pHost, pAgent);
@@ -1301,8 +1325,10 @@ BEGIN
             GET STACKED DIAGNOSTICS vSchema = SCHEMA_NAME, vTable = TABLE_NAME, vConstraint = CONSTRAINT_NAME;
             -- Another writer can claim the phone without the challenge lock.
             -- Its insert may conflict on another key before the phone index.
-            bPhoneOccupied := (vSchema = 'db' AND vTable = 'user' AND vConstraint = 'user_phone_idx')
-                              OR EXISTS (SELECT FROM db.user WHERE phone = vPhone);
+            bPhoneOccupied := CASE
+              WHEN vSchema = 'db' AND vTable = 'user' AND vConstraint = 'user_phone_idx' THEN true
+              ELSE kernel.ChallengeRegistrationPhoneOccupied(vPhone)
+            END;
             IF NOT bPhoneOccupied THEN
               RAISE;
             END IF;
