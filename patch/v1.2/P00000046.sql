@@ -21,12 +21,15 @@
 -- ambiguous. The ten-argument function is dropped and the eleven-argument one
 -- created in one transaction, so a caller never finds neither: the new parameter
 -- defaults to NULL, and a caller that still passes ten arguments is served by
--- the new function unchanged. daemon.sql holds only CREATE OR REPLACE FUNCTION
--- statements of plpgsql functions; update.psql runs it again right after.
+-- the new function unchanged. Install the matching token exchange in the
+-- same transaction, using definitions for this schema version. The current
+-- daemon routines load after the pending patches.
 -- After this patch, \df daemon.authorization_code shows one row.
 --
 -- Kernel phase, no \connect, no session, repeatable.
 --------------------------------------------------------------------------------
+
+\set ON_ERROR_STOP on
 
 -- db.oauth2 gets a row at every sign-in and oauth2.audience is read at every
 -- token request. Adding a column is a catalogue change, but it still takes an
@@ -64,8 +67,8 @@ BEGIN
 END
 $$;
 
--- Run with ON_ERROR_STOP (migrate.sh does): without it a failed statement of
--- daemon.sql turns the COMMIT below into a silent ROLLBACK.
+-- Run with ON_ERROR_STOP (migrate.sh does): without it a failed statement in
+-- the included file turns the COMMIT below into a silent ROLLBACK.
 
 BEGIN;
 
@@ -73,6 +76,6 @@ SET LOCAL lock_timeout = '10s';
 
 DROP FUNCTION IF EXISTS daemon.authorization_code(varchar, text, text, text, text, text, text, inet, boolean, integer);
 
-\ir '../../daemon/daemon.sql'
+\ir 'pkce-v1.2.46.psql'
 
 COMMIT;
