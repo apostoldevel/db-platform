@@ -435,6 +435,46 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, public, pg_temp;
 
 --------------------------------------------------------------------------------
+-- SetAudienceAuthorizationChallenge -------------------------------------------
+--------------------------------------------------------------------------------
+
+/**
+ * @brief Allow an OAuth 2.0 client of an internal provider to sign users in with a one-time code sent by SMS, or withdraw it.
+ *
+ * daemon.authorization_challenge answers only a client with this mark: it sends a
+ * one-time code to the verified phone number of a user and, for the right code,
+ * issues an authorization code bound to the PKCE challenge of the request. The
+ * client needs no secret for it, so the mark is meant for a first-party application
+ * of the platform's own operator. Off for every client by default.
+ *
+ * @param {text} pCode - Client identifier (client_id) of an internal provider
+ * @param {boolean} pEnabled - true to allow the sign-in by SMS code, false to withdraw it
+ * @return {boolean} - true when the client was found and updated
+ * @throws AccessDenied - When the caller is not an administrator
+ * @see SetAudiencePublicClient, GetInternalAudience, daemon.authorization_challenge
+ * @since 1.2.48
+ */
+CREATE OR REPLACE FUNCTION SetAudienceAuthorizationChallenge (
+  pCode         text,
+  pEnabled      boolean DEFAULT true
+) RETURNS       boolean
+AS $$
+BEGIN
+  IF session_user <> 'kernel' THEN
+    IF NOT IsUserRole(GetGroup('administrator')) THEN
+      PERFORM AccessDenied();
+    END IF;
+  END IF;
+
+  UPDATE oauth2.audience SET authorization_challenge = coalesce(pEnabled, false) WHERE id = GetInternalAudience(pCode);
+
+  RETURN FOUND;
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, public, pg_temp;
+
+--------------------------------------------------------------------------------
 -- FUNCTION GetAudience --------------------------------------------------------
 --------------------------------------------------------------------------------
 

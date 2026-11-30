@@ -845,6 +845,50 @@ CREATE UNIQUE INDEX ON db.oauth2_consent (userid, audience);
 CREATE INDEX ON db.oauth2_consent (audience);
 
 --------------------------------------------------------------------------------
+-- db.auth_challenge -----------------------------------------------------------
+--------------------------------------------------------------------------------
+
+CREATE TABLE db.auth_challenge (
+    id              bigserial PRIMARY KEY,
+    session_hash    text NOT NULL,
+    audience        integer NOT NULL REFERENCES oauth2.audience(id) ON DELETE CASCADE,
+    phone_hash      text NOT NULL,
+    userid          uuid REFERENCES db.user(id) ON DELETE CASCADE,
+    code_hash       text,
+    code_challenge  text NOT NULL,
+    scopes          text[] NOT NULL,
+    host            inet,
+    attempts        integer NOT NULL DEFAULT 0,
+    created         timestamptz NOT NULL DEFAULT Now(),
+    expires         timestamptz NOT NULL,
+    spent           timestamptz
+);
+
+COMMENT ON TABLE db.auth_challenge IS 'Sign-in by a one-time code sent by SMS (daemon.authorization_challenge): one row per code request. Rows also count code requests per phone number and per client address. Nothing secret is stored in the clear.';
+
+COMMENT ON COLUMN db.auth_challenge.id IS 'Auto-increment identifier.';
+COMMENT ON COLUMN db.auth_challenge.session_hash IS 'SHA-256 (hex) of the auth_session handed to the client.';
+COMMENT ON COLUMN db.auth_challenge.audience IS 'OAuth 2.0 client (audience) that requested the code; only it may complete the sign-in.';
+COMMENT ON COLUMN db.auth_challenge.phone_hash IS 'HMAC-SHA-256 (hex) of the normalised phone number, kept for every request whether or not the number belongs to a user.';
+COMMENT ON COLUMN db.auth_challenge.userid IS 'User the code was sent to; NULL when no code was sent (the number is unknown or not verified).';
+COMMENT ON COLUMN db.auth_challenge.code_hash IS 'HMAC-SHA-256 (hex) of the one-time code, salted with session_hash; NULL when no code was sent.';
+COMMENT ON COLUMN db.auth_challenge.code_challenge IS 'PKCE code challenge (RFC 7636, method S256) the authorization code will be bound to.';
+COMMENT ON COLUMN db.auth_challenge.scopes IS 'Requested scope codes the authorization code will carry.';
+COMMENT ON COLUMN db.auth_challenge.host IS 'Client IP address of the code request.';
+COMMENT ON COLUMN db.auth_challenge.attempts IS 'Wrong codes entered so far.';
+COMMENT ON COLUMN db.auth_challenge.created IS 'When the code was requested.';
+COMMENT ON COLUMN db.auth_challenge.expires IS 'When the code and the auth_session stop being accepted.';
+COMMENT ON COLUMN db.auth_challenge.spent IS 'When a right code was entered; the auth_session is not accepted again.';
+
+CREATE UNIQUE INDEX ON db.auth_challenge (session_hash);
+
+CREATE INDEX ON db.auth_challenge (phone_hash, created);
+CREATE INDEX ON db.auth_challenge (host, created);
+CREATE INDEX ON db.auth_challenge (created);
+CREATE INDEX ON db.auth_challenge (audience);
+CREATE INDEX ON db.auth_challenge (userid);
+
+--------------------------------------------------------------------------------
 -- db.token_header -------------------------------------------------------------
 --------------------------------------------------------------------------------
 

@@ -990,6 +990,402 @@ $$ LANGUAGE plpgsql
   SET search_path = kernel, public, pg_temp;
 
 --------------------------------------------------------------------------------
+-- daemon.authorization_challenge ----------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Sign a user in with a one-time code sent by SMS and issue an authorization code (Authorization Challenge Endpoint of OAuth 2.0 for First-Party Applications).
+ *
+ * Two steps, told apart by auth_session in the payload.
+ *
+ * Step 1 — client_id, response_type=code, scope, code_challenge with
+ * code_challenge_method=S256 (both required), login_hint (the phone number),
+ * hashcode (optional, 11 characters, appended to the SMS). The answer is the same whether the
+ * number belongs to a user or not: 403 insufficient_authorization with a fresh
+ * auth_session and expires_in. A code is sent only to a user whose phone number
+ * is verified in a profile of the requested scope.
+ *
+ * Step 2 — client_id, auth_session, otp. The right code: 200 with
+ * authorization_code, bound to the client and to the code_challenge of step 1,
+ * issued without redirect_uri and exchanged at daemon.token
+ * (grant_type=authorization_code with code_verifier). A wrong code: 403
+ * insufficient_authorization, the attempt counts. An unknown, expired or spent
+ * auth_session, one of another client, or one out of attempts: 400 invalid_session.
+ *
+ * Only a client marked by SetAudienceAuthorizationChallenge is served; the client
+ * is not authenticated by a secret. Code requests are limited per phone number,
+ * counted for any number, and per client address; over the limit: 429 slow_down
+ * with retry_after. The limits are read from the registry key
+ * CONFIG\OAuth2\Challenge; a missing or non-positive value reads the default:
+ * Interval 60 (seconds between two codes to one number), PerHour 5, PerDay 10
+ * (codes to one number), HostPerHour 20 (codes from one address), Attempts 5
+ * (wrong codes per auth_session), Lifetime 300 (seconds), Length 6 (digits, 6 to 9).
+ *
+ * auth_session, the code and the phone number are stored as hashes only.
+ *
+ * @param {text} pClientId - OAuth 2.0 client identifier (oauth2.audience.code)
+ * @param {jsonb} pPayload - Request body
+ * @param {text} pAgent - HTTP User-Agent string
+ * @param {inet} pHost - Client IP address
+ * @return {json} - {"code": <HTTP status>, "body": {...}, "retry_after": <seconds, with 429 only>};
+ *                  {"error": {"code", "error", "message"}} when the request could not be completed
+ * @see SetAudienceAuthorizationChallenge, daemon.authorization_code, daemon.token
+ * @since 1.2.48
+ */
+CREATE OR REPLACE FUNCTION daemon.authorization_challenge (
+  pClientId         text,
+  pPayload          jsonb,
+  pAgent            text DEFAULT null,
+  pHost             inet DEFAULT null
+) RETURNS           json
+AS $$
+DECLARE
+  cKey              constant text := 'CONFIG\OAuth2\Challenge';
+
+  r                 db.auth_challenge%rowtype;
+
+  nInterval         integer;
+  nPerHour          integer;
+  nPerDay           integer;
+  nHostPerHour      integer;
+  nAttempts         integer;
+  nLifetime         integer;
+  nLength           integer;
+
+  nAudience         integer;
+  nOAuth2           bigint;
+  nRetry            integer;
+
+  bEnabled          boolean;
+  vApplicationType  char;
+
+  uUserId           uuid;
+  arUsers           uuid[];
+  arScopes          text[];
+
+  vAuthSession      text;
+  vSessionHash      text;
+  vPhone            text;
+  vPhoneHash        text;
+  vOtp              text;
+  vCodeHash         text;
+  vCodeChallenge    text;
+  vHashCode         text;
+  vLocale           text;
+  vProfile          text;
+  vMessage          text;
+
+  vSystemId         text;
+  vSystemSecret     text;
+  vSystemSession    text;
+  vSession          text;
+  vCode             text;
+
+  vContext          text;
+
+  ErrorCode         int;
+  ErrorMessage      text;
+  vErrorId          text;
+BEGIN
+  PERFORM SetClientHost(pHost);  -- a client request: see CheckIPTable
+
+  -- Every answer of a decision is {"code", "body"}: the caller writes body as the
+  -- HTTP body under status code. The body is an RFC 6749 §5.2 error object, or
+  -- the draft's insufficient_authorization with auth_session, which the error
+  -- envelope of the other daemon.* answers could not carry.
+  IF NULLIF(pClientId, '') IS NULL THEN
+    RETURN json_build_object('code', 400, 'body', json_build_object('error', 'invalid_request', 'error_description', 'Missing parameter: client_id'));
+  END IF;
+
+  -- Internal providers only, as for daemon.authorization_code.
+  nAudience := GetInternalAudience(pClientId);
+
+  IF nAudience IS NULL THEN
+    RETURN json_build_object('code', 401, 'body', json_build_object('error', 'invalid_client', 'error_description', 'The OAuth 2.0 client was not found.'));
+  END IF;
+
+  SELECT p.type, a.authorization_challenge INTO vApplicationType, bEnabled
+    FROM oauth2.audience a
+         INNER JOIN oauth2.application p ON p.id = a.application
+   WHERE a.id = nAudience;
+
+  -- A client that hosts a user (web or native) and that an administrator has
+  -- allowed this sign-in; nobody else.
+  IF coalesce(vApplicationType, 'S') NOT IN ('W', 'N') OR NOT coalesce(bEnabled, false) THEN
+    RETURN json_build_object('code', 400, 'body', json_build_object('error', 'unauthorized_client', 'error_description', 'The client is not authorized to use this endpoint.'));
+  END IF;
+
+  -- The table and the column come with patch P00000048.
+  IF to_regclass('db.auth_challenge') IS NULL THEN
+    PERFORM WriteToEventLog('E', 5000, 'exception', 'error', 'db.auth_challenge is missing: apply patch P00000048 before serving the authorization challenge.');
+    RETURN json_build_object('error', json_build_object('code', 500, 'error', 'server_error', 'message', 'The authorization server is not fully migrated.'));
+  END IF;
+
+  -- The limits. A value the registry does not hold, or holds as zero or below,
+  -- reads the default: the limit cannot be switched off.
+  nInterval := coalesce(NULLIF(greatest(RegGetValueInteger('CURRENT_CONFIG', cKey, 'Interval', null), 0), 0), 60);
+  nPerHour := coalesce(NULLIF(greatest(RegGetValueInteger('CURRENT_CONFIG', cKey, 'PerHour', null), 0), 0), 5);
+  nPerDay := coalesce(NULLIF(greatest(RegGetValueInteger('CURRENT_CONFIG', cKey, 'PerDay', null), 0), 0), 10);
+  nHostPerHour := coalesce(NULLIF(greatest(RegGetValueInteger('CURRENT_CONFIG', cKey, 'HostPerHour', null), 0), 0), 20);
+  nAttempts := coalesce(NULLIF(greatest(RegGetValueInteger('CURRENT_CONFIG', cKey, 'Attempts', null), 0), 0), 5);
+  nLifetime := coalesce(NULLIF(greatest(RegGetValueInteger('CURRENT_CONFIG', cKey, 'Lifetime', null), 0), 0), 300);
+  nLength := least(greatest(coalesce(RegGetValueInteger('CURRENT_CONFIG', cKey, 'Length', null), 6), 6), 9);
+
+  vAuthSession := NULLIF(pPayload->>'auth_session', '');
+
+  ------------------------------------------------------------------------------
+  -- Step 2: the code entered by the user
+  ------------------------------------------------------------------------------
+
+  IF vAuthSession IS NOT NULL THEN
+    vSessionHash := encode(digest(vAuthSession, 'sha256'), 'hex');
+
+    SELECT * INTO r FROM db.auth_challenge WHERE session_hash = vSessionHash FOR UPDATE;
+
+    IF NOT FOUND OR r.audience <> nAudience OR r.spent IS NOT NULL OR r.expires <= Now() OR r.attempts >= nAttempts THEN
+      RETURN json_build_object('code', 400, 'body', json_build_object('error', 'invalid_session', 'error_description', 'The auth_session is not valid.'));
+    END IF;
+
+    vOtp := NULLIF(pPayload->>'otp', '');
+
+    IF vOtp IS NOT NULL THEN
+      vCodeHash := encode(hmac(vOtp || ':' || r.session_hash, GetSecretKey(), 'sha256'), 'hex');
+    END IF;
+
+    -- No code was sent for this auth_session (an unknown or unverified number):
+    -- every code is wrong, and is answered as one.
+    IF r.code_hash IS NULL OR vCodeHash IS DISTINCT FROM r.code_hash THEN
+      UPDATE db.auth_challenge SET attempts = attempts + 1 WHERE id = r.id;
+
+      RETURN json_build_object('code', 403, 'body', json_build_object('error', 'insufficient_authorization', 'error_description', 'The code is not valid.',
+                               'auth_session', vAuthSession, 'expires_in', greatest(ceil(extract(EPOCH FROM r.expires - Now()))::integer, 1)));
+    END IF;
+
+    -- One-time: spent before anything is issued for it.
+    UPDATE db.auth_challenge SET spent = Now() WHERE id = r.id;
+
+    -- The code is issued as daemon.authorization_code issues it: the system
+    -- client signs in, opens the user's session under a new db.oauth2 row of the
+    -- requesting client, and signs out. Offline, so that the exchange yields a
+    -- refresh token; no redirect_uri, none is sent at the exchange.
+    vSystemId := oauth2_system_client_id();
+
+    SELECT a.secret INTO vSystemSecret FROM oauth2.audience a WHERE a.code = vSystemId;
+
+    IF NOT FOUND THEN
+      RETURN json_build_object('error', json_build_object('code', 500, 'error', 'server_error', 'message', 'The system OAuth 2.0 client was not FOUND.'));
+    END IF;
+
+    -- CheckPassword, not a failed SignIn: see daemon.authorization_code.
+    IF NOT CheckPassword(vSystemId, vSystemSecret) THEN
+      PERFORM WriteToEventLog('E', 5000, 'exception', 'error',
+        format('The system OAuth 2.0 client "%s" cannot sign in: %s. The db.user password and the oauth2.audience secret have diverged; re-run CreateUser for that client.',
+               vSystemId, GetErrorMessage()));
+      RETURN json_build_object('error', json_build_object('code', 500, 'error', 'server_error', 'message', 'The authorization server is not configured correctly.'));
+    END IF;
+
+    vSystemSession := SignIn(CreateSystemOAuth2(), vSystemId, vSystemSecret, pAgent, pHost);
+
+    IF vSystemSession IS NULL THEN
+      SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(GetErrorMessage());
+      PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
+      RETURN json_build_object('error', json_build_object('code', 500, 'error', 'server_error', 'message', 'The system OAuth 2.0 client is not authorized.'));
+    END IF;
+
+    nOAuth2 := CreateOAuth2(nAudience, r.scopes, 'offline', null, null);
+
+    UPDATE db.oauth2 SET code_challenge = r.code_challenge WHERE id = nOAuth2;
+
+    vSession := GetSession(r.userid, nOAuth2, pAgent, pHost, true, false);
+
+    SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(GetErrorMessage());
+
+    PERFORM SignOut(vSystemSession);
+
+    IF vSession IS NULL THEN
+      PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
+      RETURN json_build_object('code', 403, 'body', json_build_object('error', 'access_denied', 'error_description', 'The user could not be signed in to this client.'));
+    END IF;
+
+    vCode := oauth2_current_code(vSession);
+
+    IF vCode IS NULL THEN
+      RETURN json_build_object('error', json_build_object('code', 500, 'error', 'server_error', 'message', 'Authorization code was not issued.'));
+    END IF;
+
+    RETURN json_build_object('code', 200, 'body', json_build_object('authorization_code', vCode));
+  END IF;
+
+  ------------------------------------------------------------------------------
+  -- Step 1: a code for a phone number
+  ------------------------------------------------------------------------------
+
+  IF pPayload->>'response_type' IS DISTINCT FROM 'code' THEN
+    RETURN json_build_object('code', 400, 'body', json_build_object('error', 'invalid_request', 'error_description', 'Invalid parameter: response_type'));
+  END IF;
+
+  -- PKCE is required of every client here, public or not: the authorization code
+  -- is handed to the caller directly, and the verifier is what ties its exchange
+  -- to the device that asked. S256 only.
+  vCodeChallenge := NULLIF(pPayload->>'code_challenge', '');
+
+  IF vCodeChallenge IS NULL OR pPayload->>'code_challenge_method' IS DISTINCT FROM 'S256' OR vCodeChallenge !~ '^[A-Za-z0-9_-]{43}$' THEN
+    RETURN json_build_object('code', 400, 'body', json_build_object('error', 'invalid_request', 'error_description', 'PKCE is required: code_challenge with code_challenge_method S256.'));
+  END IF;
+
+  -- Malformed input is answered here, before the limits and the lookup, so that
+  -- the answer does not depend on the number. TrimPhone raises outside 10 to 12
+  -- digits: checked first.
+  IF NULLIF(pPayload->>'login_hint', '') IS NULL THEN
+    RETURN json_build_object('code', 400, 'body', json_build_object('error', 'invalid_request', 'error_description', 'Missing parameter: login_hint'));
+  END IF;
+
+  IF length(regexp_replace(pPayload->>'login_hint', '[^0-9]', '', 'g')) NOT BETWEEN 10 AND 12 THEN
+    RETURN json_build_object('code', 400, 'body', json_build_object('error', 'invalid_request', 'error_description', 'Invalid parameter: login_hint'));
+  END IF;
+
+  vPhone := TrimPhone(pPayload->>'login_hint');
+
+  -- The hash of an Android application (SMS Retriever API): 11 characters. The
+  -- client is not authenticated, so nothing else of its choosing goes into the SMS.
+  vHashCode := NULLIF(pPayload->>'hashcode', '');
+
+  IF vHashCode IS NOT NULL AND vHashCode !~ '^[A-Za-z0-9+/]{11}$' THEN
+    RETURN json_build_object('code', 400, 'body', json_build_object('error', 'invalid_request', 'error_description', 'Invalid parameter: hashcode'));
+  END IF;
+
+  -- An explicit scope: an empty one would expand to every scope, and the code
+  -- would carry all of them on the strength of a profile in any one.
+  IF NULLIF(pPayload->>'scope', '') IS NULL THEN
+    RETURN json_build_object('code', 400, 'body', json_build_object('error', 'invalid_request', 'error_description', 'Missing parameter: scope'));
+  END IF;
+
+  BEGIN
+    arScopes := ScopeToArray(pPayload->>'scope');
+  EXCEPTION
+  WHEN others THEN
+    RETURN json_build_object('code', 400, 'body', json_build_object('error', 'invalid_scope', 'error_description', 'Invalid parameter: scope'));
+  END;
+
+  vPhoneHash := encode(hmac(vPhone, GetSecretKey(), 'sha256'), 'hex');
+
+  -- Requests from one address, and for one number, are counted one after
+  -- another: the address first, always in this order.
+  PERFORM pg_advisory_xact_lock(hashtext('auth_challenge:host:' || coalesce(host(pHost), '-')));
+  PERFORM pg_advisory_xact_lock(hashtext('auth_challenge:phone:' || vPhoneHash));
+
+  -- Rows are kept as long as the longest window counts them.
+  DELETE FROM db.auth_challenge WHERE created < Now() - interval '1 day' AND expires < Now();
+
+  -- Over a limit when the window already holds as many requests as it allows;
+  -- the wait ends when the oldest of them leaves the window. Counted for any
+  -- number, known or not, so the answer says nothing about the number.
+  SELECT max(ceil(extract(EPOCH FROM t.created + make_interval(secs => t.win) - Now()))::integer) INTO nRetry
+    FROM (
+      (SELECT c.created, nInterval AS win FROM db.auth_challenge c
+        WHERE c.phone_hash = vPhoneHash AND c.created > Now() - make_interval(secs => nInterval)
+        ORDER BY c.created DESC OFFSET 0 LIMIT 1)
+      UNION ALL
+      (SELECT c.created, 3600 FROM db.auth_challenge c
+        WHERE c.phone_hash = vPhoneHash AND c.created > Now() - interval '1 hour'
+        ORDER BY c.created DESC OFFSET nPerHour - 1 LIMIT 1)
+      UNION ALL
+      (SELECT c.created, 86400 FROM db.auth_challenge c
+        WHERE c.phone_hash = vPhoneHash AND c.created > Now() - interval '1 day'
+        ORDER BY c.created DESC OFFSET nPerDay - 1 LIMIT 1)
+      UNION ALL
+      (SELECT c.created, 3600 FROM db.auth_challenge c
+        WHERE c.host = pHost AND c.created > Now() - interval '1 hour'
+        ORDER BY c.created DESC OFFSET nHostPerHour - 1 LIMIT 1)
+    ) AS t;
+
+  IF nRetry IS NOT NULL THEN
+    RETURN json_build_object('code', 429, 'body', json_build_object('error', 'slow_down', 'error_description', 'Too many code requests. Try again later.'), 'retry_after', greatest(nRetry, 1));
+  END IF;
+
+  -- The user whose number this is, verified in a profile of the requested scope.
+  SELECT array_agg(DISTINCT u.id), min(l.code) INTO arUsers, vLocale
+    FROM db.user u
+         INNER JOIN db.profile p ON p.userid = u.id AND p.phone_verified
+         INNER JOIN db.locale l ON l.id = p.locale
+   WHERE u.phone = vPhone
+     AND u.type = 'U'
+     AND p.scope IN (SELECT s.id FROM db.scope s WHERE s.code = ANY(arScopes)
+                      UNION
+                     SELECT a.scope FROM db.scope_alias a WHERE a.code = ANY(arScopes));
+
+  IF cardinality(arUsers) = 1 THEN
+    uUserId := arUsers[1];
+  END IF;
+
+  vAuthSession := url_encode(gen_random_bytes(32));
+  vSessionHash := encode(digest(vAuthSession, 'sha256'), 'hex');
+
+  IF uUserId IS NOT NULL THEN
+    -- 56 random bits: the bias of the modulo stays below 10^-7 for 9 digits.
+    vOtp := lpad(((('x' || encode(gen_random_bytes(7), 'hex'))::bit(56)::bigint) % (10::bigint ^ nLength)::bigint)::text, nLength, '0');
+
+    IF vLocale = 'ru' THEN
+      vMessage := format('Код для входа: %s.', vOtp);
+    ELSE
+      vMessage := format('Sign-in code: %s.', vOtp);
+    END IF;
+
+    IF vHashCode IS NOT NULL THEN
+      vMessage := concat(vMessage, E'\n\n\n\n', vHashCode);
+    END IF;
+
+    vProfile := RegGetValueString('CURRENT_CONFIG', 'CONFIG\CurrentProject\SMS', 'Address', uUserId);
+
+    -- The SMS is sent in a session of the system client, as the codes of
+    -- password recovery are.
+    vSystemId := oauth2_system_client_id();
+
+    SELECT a.secret INTO vSystemSecret FROM oauth2.audience a WHERE a.code = vSystemId;
+
+    IF FOUND AND CheckPassword(vSystemId, vSystemSecret) THEN
+      vSystemSession := SignIn(CreateSystemOAuth2(), vSystemId, vSystemSecret, pAgent, pHost);
+    END IF;
+
+    IF vSystemSession IS NULL THEN
+      PERFORM WriteToEventLog('E', 5000, 'exception', 'error', 'The system OAuth 2.0 client cannot sign in: no sign-in code was sent.');
+    ELSE
+      IF SendSMS(null, vProfile, vMessage, uUserId) IS NOT NULL THEN
+        vCodeHash := encode(hmac(vOtp || ':' || vSessionHash, GetSecretKey(), 'sha256'), 'hex');
+      END IF;
+
+      PERFORM SignOut(vSystemSession);
+    END IF;
+  END IF;
+
+  INSERT INTO db.auth_challenge (session_hash, audience, phone_hash, userid, code_hash, code_challenge, scopes, host, expires)
+  VALUES (vSessionHash, nAudience, vPhoneHash, CASE WHEN vCodeHash IS NOT NULL THEN uUserId END, vCodeHash, vCodeChallenge, arScopes, pHost, Now() + make_interval(secs => nLifetime));
+
+  RETURN json_build_object('code', 403, 'body', json_build_object('error', 'insufficient_authorization', 'error_description', 'Enter the code sent by SMS.',
+                           'auth_session', vAuthSession, 'expires_in', nLifetime));
+EXCEPTION
+WHEN others THEN
+  GET STACKED DIAGNOSTICS ErrorMessage = MESSAGE_TEXT, vContext = PG_EXCEPTION_CONTEXT;
+
+  PERFORM SetErrorMessage(ErrorMessage);
+
+  SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(ErrorMessage);
+
+  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
+  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+
+  -- GetSession refuses a locked or disabled user by raising: a decision about
+  -- this request, not a failure of the server. The reason stays in the event log.
+  IF ErrorCode BETWEEN 400 AND 499 THEN
+    RETURN json_build_object('error', json_build_object('code', 403, 'error', 'access_denied', 'message', 'The user could not be signed in to this client.'));
+  END IF;
+
+  RETURN json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', 'server_error', 'message', 'The authorization server could not complete the request.'));
+END;
+$$ LANGUAGE plpgsql
+  SECURITY DEFINER
+  SET search_path = kernel, public, pg_temp;
+
+--------------------------------------------------------------------------------
 -- daemon.token ----------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
@@ -1146,10 +1542,6 @@ BEGIN
 
     redirect_uri := pPayload->>'redirect_uri';
 
-    IF redirect_uri IS NULL THEN
-      RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_request', 'message', 'Missing parameter: redirect_uri'));
-    END IF;
-
     vHash := GetTokenHash(auth_code, GetSecretKey());
 
     SELECT h.oauth2 INTO nOauth2
@@ -1173,8 +1565,18 @@ BEGIN
       RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_grant', 'message', 'Malformed auth code.'));
     END IF;
 
-    IF vRedirectURI != redirect_uri THEN
-      RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_grant', 'message', 'Redirect URI mismatch.'));
+    -- RFC 6749 §4.1.3: redirect_uri is required when the authorization request
+    -- carried one, and must then be identical. A code issued without one (by
+    -- daemon.authorization_challenge, or by the password and ticket grants when
+    -- the request named none) needs none, and a value sent for it is not compared.
+    IF vRedirectURI IS NOT NULL THEN
+      IF redirect_uri IS NULL THEN
+        RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_request', 'message', 'Missing parameter: redirect_uri'));
+      END IF;
+
+      IF vRedirectURI <> redirect_uri THEN
+        RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_grant', 'message', 'Redirect URI mismatch.'));
+      END IF;
     END IF;
 
     -- PKCE (RFC 7636 §4.6). A code issued with a challenge is redeemed only with the
