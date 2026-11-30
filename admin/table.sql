@@ -295,6 +295,38 @@ CREATE TRIGGER t_user_after_insert
 --------------------------------------------------------------------------------
 
 /**
+ * @brief Normalize the phone number when it changes.
+ * @since 1.2.49
+ */
+CREATE OR REPLACE FUNCTION db.ft_user_before_update()
+RETURNS trigger AS $$
+DECLARE
+  vPhone        text;
+BEGIN
+  IF NEW.phone IS NOT NULL AND OLD.phone IS DISTINCT FROM NEW.phone THEN
+    vPhone := TrimPhone(NEW.phone);
+    IF vPhone IS NULL AND nullif(btrim(NEW.phone), '') IS NOT NULL THEN
+      PERFORM InvalidPhoneNumber(NEW.phone);
+    END IF;
+    NEW.phone := vPhone;
+  END IF;
+
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+
+CREATE TRIGGER t_user_before_update
+  BEFORE UPDATE ON db.user
+  FOR EACH ROW
+  EXECUTE FUNCTION db.ft_user_before_update();
+
+--------------------------------------------------------------------------------
+
+/**
  * @brief Reset verification flags when email or phone changes.
  * @since 1.0.0
  */
@@ -303,10 +335,6 @@ RETURNS trigger AS $$
 BEGIN
   IF OLD.email IS DISTINCT FROM NEW.email THEN
     UPDATE db.profile SET email_verified = false WHERE userid = NEW.id;
-  END IF;
-
-  IF NEW.phone IS NOT NULL THEN
-    NEW.phone := TrimPhone(NEW.phone);
   END IF;
 
   IF OLD.phone IS DISTINCT FROM NEW.phone THEN
@@ -861,16 +889,19 @@ CREATE TABLE db.auth_challenge (
     attempts        integer NOT NULL DEFAULT 0,
     created         timestamptz NOT NULL DEFAULT Now(),
     expires         timestamptz NOT NULL,
-    spent           timestamptz
+    spent           timestamptz,
+    verified        timestamptz,
+    registration_phone bytea,
+    registration_scope uuid
 );
 
-COMMENT ON TABLE db.auth_challenge IS 'Sign-in by a one-time code sent by SMS (daemon.authorization_challenge): one row per code request. Rows also count code requests per phone number and per client address. Nothing secret is stored in the clear.';
+COMMENT ON TABLE db.auth_challenge IS 'One row per SMS authorization challenge. Rows count requests per phone number and address, and codes queued for registration.';
 
 COMMENT ON COLUMN db.auth_challenge.id IS 'Auto-increment identifier.';
 COMMENT ON COLUMN db.auth_challenge.session_hash IS 'SHA-256 (hex) of the auth_session handed to the client.';
 COMMENT ON COLUMN db.auth_challenge.audience IS 'OAuth 2.0 client (audience) that requested the code; only it may complete the sign-in.';
 COMMENT ON COLUMN db.auth_challenge.phone_hash IS 'HMAC-SHA-256 (hex) of the normalised phone number, kept for every request whether or not the number belongs to a user.';
-COMMENT ON COLUMN db.auth_challenge.userid IS 'User the code was sent to; NULL when no code was sent (the number is unknown or not verified).';
+COMMENT ON COLUMN db.auth_challenge.userid IS 'Existing user the code was sent to; NULL for registration or when no code was sent.';
 COMMENT ON COLUMN db.auth_challenge.code_hash IS 'HMAC-SHA-256 (hex) of the one-time code, salted with session_hash; NULL when no code was sent.';
 COMMENT ON COLUMN db.auth_challenge.code_challenge IS 'PKCE code challenge (RFC 7636, method S256) the authorization code will be bound to.';
 COMMENT ON COLUMN db.auth_challenge.scopes IS 'Requested scope codes the authorization code will carry.';
@@ -878,7 +909,10 @@ COMMENT ON COLUMN db.auth_challenge.host IS 'Client IP address of the code reque
 COMMENT ON COLUMN db.auth_challenge.attempts IS 'Wrong codes entered so far.';
 COMMENT ON COLUMN db.auth_challenge.created IS 'When the code was requested.';
 COMMENT ON COLUMN db.auth_challenge.expires IS 'When the code and the auth_session stop being accepted.';
-COMMENT ON COLUMN db.auth_challenge.spent IS 'When a right code was entered; the auth_session is not accepted again.';
+COMMENT ON COLUMN db.auth_challenge.spent IS 'When the challenge was consumed.';
+COMMENT ON COLUMN db.auth_challenge.verified IS 'When the one-time code for registration was verified.';
+COMMENT ON COLUMN db.auth_challenge.registration_phone IS 'Normalized registration phone encrypted with the auth_session. Cleared when the challenge is consumed.';
+COMMENT ON COLUMN db.auth_challenge.registration_scope IS 'Resolved scope for the registration profile.';
 
 CREATE UNIQUE INDEX ON db.auth_challenge (session_hash);
 

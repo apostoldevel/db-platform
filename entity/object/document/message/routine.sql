@@ -467,6 +467,63 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- SendSMSToPhone ---------------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Queue an SMS to a phone number via the MTS Omnichannel API.
+ * @param {uuid} pParent - Parent object reference
+ * @param {text} pProfile - SMS sender address
+ * @param {text} pMessage - SMS text content
+ * @param {text} pPhone - Target phone number
+ * @return {uuid} - HTTP fetch message identifier, or NULL on failure
+ * @since 1.2.49
+ */
+CREATE OR REPLACE FUNCTION SendSMSToPhone (
+  pParent       uuid,
+  pProfile      text,
+  pMessage      text,
+  pPhone        text
+) RETURNS       uuid
+AS $$
+DECLARE
+  profile       text;
+  address       text;
+
+  headers       jsonb;
+  content       jsonb;
+
+  uMessageId    uuid;
+
+  vAPI          text;
+  vToken        text;
+  vUserAgent    text;
+BEGIN
+  vUserAgent := RegGetValueString('CURRENT_CONFIG', 'CONFIG\CurrentProject', 'Name');
+  vAPI := coalesce(RegGetValueString('CURRENT_CONFIG', 'CONFIG\Service\MTS\API', 'URL'), 'https://omnichannel.mts.ru/http-api/v1');
+  vToken := RegGetValueString('CURRENT_CONFIG', 'CONFIG\Service\MTS\API', 'Token');
+
+  IF pPhone IS NOT NULL THEN
+    profile := 'mts';
+    address := '/messages';
+    content := json_build_object('messages', jsonb_build_array(json_build_object('content', json_build_object('short_text', pMessage), 'to', jsonb_build_array(json_build_object('msisdn', pPhone)))), 'options', json_build_object('from',  json_build_object('sms_address', pProfile)));
+
+    headers := jsonb_build_object('User-Agent', coalesce(vUserAgent, 'Apostol'), 'Accept', 'application/json', 'Content-Type', 'application/json');
+    headers := headers || jsonb_build_object('Authorization', 'Basic ' || vToken);
+
+    uMessageId := http."fetch"(vAPI || address, 'POST', headers, content, 'api.mts_done', 'api.mts_fail', 'mts', profile, address, pMessage, 'curl', jsonb_build_object('session', current_session(), 'user_id', current_userid()));
+
+    PERFORM WriteToEventLog('M', 5003, 'notification.sms', 'send', format('SMS submitted for delivery: %s', uMessageId), uMessageId);
+  ELSE
+    PERFORM WriteToEventLog('E', 5003, 'notification.sms', 'error', 'Failed to send SMS, phone number not set.', pParent);
+  END IF;
+
+  RETURN uMessageId;
+END
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- SendSMS ---------------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
@@ -486,44 +543,11 @@ CREATE OR REPLACE FUNCTION SendSMS (
 ) RETURNS       uuid
 AS $$
 DECLARE
-  profile       text;
-  address       text;
-  subject       text;
-
-  headers       jsonb;
-  content       jsonb;
-
-  uMessageId    uuid;
-
-  vAPI          text;
-  vToken        text;
   vPhone        text;
-  vUserAgent    text;
 BEGIN
-  vUserAgent := RegGetValueString('CURRENT_CONFIG', 'CONFIG\CurrentProject', 'Name');
-  vAPI := coalesce(RegGetValueString('CURRENT_CONFIG', 'CONFIG\Service\MTS\API', 'URL'), 'https://omnichannel.mts.ru/http-api/v1');
-  vToken := RegGetValueString('CURRENT_CONFIG', 'CONFIG\Service\MTS\API', 'Token');
-
   SELECT phone INTO vPhone FROM db.user WHERE id = pUserId;
-
-  IF vPhone IS NOT NULL THEN
-    profile := 'mts';
-    address := '/messages';
-    subject := vPhone;
-    content := json_build_object('messages', jsonb_build_array(json_build_object('content', json_build_object('short_text', pMessage), 'to', jsonb_build_array(json_build_object('msisdn', vPhone)))), 'options', json_build_object('from',  json_build_object('sms_address', pProfile)));
-
-    headers := jsonb_build_object('User-Agent', coalesce(vUserAgent, 'Apostol'), 'Accept', 'application/json', 'Content-Type', 'application/json');
-    headers := headers || jsonb_build_object('Authorization', 'Basic ' || vToken);
-
-    uMessageId := http."fetch"(vAPI || address, 'POST', headers, content, 'api.mts_done', 'api.mts_fail', 'mts', profile, address, pMessage, 'curl', jsonb_build_object('session', current_session(), 'user_id', current_userid()));
-
-    PERFORM WriteToEventLog('M', 5003, 'notification.sms', 'send', format('SMS submitted for delivery: %s', uMessageId), uMessageId);
-  ELSE
-    PERFORM WriteToEventLog('E', 5003, 'notification.sms', 'error', 'Failed to send SMS, phone number not set.', pParent);
-  END IF;
-
-  RETURN uMessageId;
-END
+  RETURN SendSMSToPhone(pParent, pProfile, pMessage, vPhone);
+END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;

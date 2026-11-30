@@ -995,14 +995,14 @@ $$ LANGUAGE plpgsql
 /**
  * @brief Sign a user in with a one-time code sent by SMS and issue an authorization code (Authorization Challenge Endpoint of OAuth 2.0 for First-Party Applications).
  *
- * Two steps, told apart by auth_session in the payload.
+ * An existing user signs in with two requests. Registration adds a third request.
  *
  * Step 1 — client_id, response_type=code, scope, code_challenge with
  * code_challenge_method=S256 (both required), login_hint (the phone number),
  * hashcode (optional, 11 characters, appended to the SMS). The answer is the same whether the
  * number belongs to a user or not: 403 insufficient_authorization with a fresh
- * auth_session and expires_in. A code is sent only to a user whose phone number
- * is verified in a profile of the requested scope.
+ * auth_session and expires_in. Codes are sent to a verified number in the
+ * requested scope, or to a number eligible for SMS registration.
  *
  * Step 2 — client_id, auth_session, otp. The right code: 200 with
  * authorization_code, bound to the client and to the code_challenge of step 1,
@@ -1010,6 +1010,11 @@ $$ LANGUAGE plpgsql
  * (grant_type=authorization_code with code_verifier). A wrong code: 403
  * insufficient_authorization, the attempt counts. An unknown, expired or spent
  * auth_session, one of another client, or one out of attempts: 400 invalid_session.
+ *
+ * For registration, the right code returns registration_required and the
+ * current consent documents. Step 3 sends the same auth_session and a
+ * registration object containing name, optional email and consent codes.
+ * The documents are read again before the registration is completed.
  *
  * Only a client marked by SetAudienceAuthorizationChallenge is served; the client
  * is not authenticated by a secret. Code requests are limited per phone number,
@@ -1020,7 +1025,9 @@ $$ LANGUAGE plpgsql
  * (codes to one number), HostPerHour 20 (codes from one address), Attempts 5
  * (wrong codes per auth_session), Lifetime 300 (seconds), Length 6 (digits, 6 to 9).
  *
- * auth_session, the code and the phone number are stored as hashes only.
+ * RegisterPerHour defaults to 100 queued registration codes across all clients.
+ * The registration phone is encrypted with the auth_session until consumed.
+ * Only hashes of the auth_session and the one-time code are stored.
  *
  * @param {text} pClientId - OAuth 2.0 client identifier (oauth2.audience.code)
  * @param {jsonb} pPayload - Request body
@@ -1047,6 +1054,7 @@ DECLARE
   nPerHour          integer;
   nPerDay           integer;
   nHostPerHour      integer;
+  nRegisterPerHour  integer;
   nAttempts         integer;
   nLifetime         integer;
   nLength           integer;
@@ -1056,6 +1064,17 @@ DECLARE
   nRetry            integer;
 
   bEnabled          boolean;
+  bRegistration     boolean;
+  bComplete         boolean;
+
+  jRegistration     jsonb;
+  jDocuments        jsonb;
+  arConsents        text[];
+
+  uScope            uuid;
+  arScopeIds        uuid[];
+  uSms              uuid;
+  tsRequest         timestamptz;
   vApplicationType  char;
 
   uUserId           uuid;
@@ -1103,7 +1122,8 @@ BEGIN
     RETURN json_build_object('code', 401, 'body', json_build_object('error', 'invalid_client', 'error_description', 'The OAuth 2.0 client was not found.'));
   END IF;
 
-  SELECT p.type, a.authorization_challenge INTO vApplicationType, bEnabled
+  SELECT p.type, a.authorization_challenge, a.challenge_registration
+    INTO vApplicationType, bEnabled, bRegistration
     FROM oauth2.audience a
          INNER JOIN oauth2.application p ON p.id = a.application
    WHERE a.id = nAudience;
@@ -1130,38 +1150,81 @@ BEGIN
   nLifetime := coalesce(NULLIF(greatest(RegGetValueInteger('CURRENT_CONFIG', cKey, 'Lifetime', null), 0), 0), 300);
   nLength := least(greatest(coalesce(RegGetValueInteger('CURRENT_CONFIG', cKey, 'Length', null), 6), 6), 9);
 
+  bRegistration := bRegistration AND ChallengeRegistrationAvailable();
+  bComplete := coalesce(pPayload ? 'registration', false);
   vAuthSession := NULLIF(pPayload->>'auth_session', '');
 
+  IF bComplete AND vAuthSession IS NULL THEN
+    RETURN json_build_object('code', 400, 'body', json_build_object('error', 'invalid_session', 'error_description', 'The auth_session is not valid.'));
+  END IF;
+
   ------------------------------------------------------------------------------
-  -- Step 2: the code entered by the user
+  -- Steps 2 and 3: verify the code or complete registration
   ------------------------------------------------------------------------------
 
   IF vAuthSession IS NOT NULL THEN
     vSessionHash := encode(digest(vAuthSession, 'sha256'), 'hex');
 
+    IF bComplete AND bRegistration THEN
+      -- Take the phone lock before locking the row, as on code requests.
+      SELECT phone_hash INTO vPhoneHash FROM db.auth_challenge
+       WHERE session_hash = vSessionHash AND audience = nAudience AND verified IS NOT NULL
+         AND spent IS NULL AND expires > clock_timestamp();
+      IF FOUND THEN
+        PERFORM pg_advisory_xact_lock(hashtext('auth_challenge:phone:' || vPhoneHash));
+      END IF;
+    END IF;
+
     SELECT * INTO r FROM db.auth_challenge WHERE session_hash = vSessionHash FOR UPDATE;
 
-    IF NOT FOUND OR r.audience <> nAudience OR r.spent IS NOT NULL OR r.expires <= Now() OR r.attempts >= nAttempts THEN
+    IF NOT FOUND OR r.audience <> nAudience OR r.spent IS NOT NULL OR r.expires <= clock_timestamp() OR r.attempts >= nAttempts
+       OR (bComplete AND (vPhoneHash IS NULL OR r.verified IS NULL OR r.registration_phone IS NULL OR r.registration_scope IS NULL))
+       OR (r.registration_scope IS NOT NULL AND NOT bRegistration) THEN
       RETURN json_build_object('code', 400, 'body', json_build_object('error', 'invalid_session', 'error_description', 'The auth_session is not valid.'));
     END IF;
 
-    vOtp := NULLIF(pPayload->>'otp', '');
+    IF bComplete THEN
+      jRegistration := pPayload->'registration';
+      IF pPayload ? 'otp'
+         OR jsonb_typeof(jRegistration) IS DISTINCT FROM 'object'
+         OR jsonb_typeof(jRegistration->'name') IS DISTINCT FROM 'object'
+         OR jsonb_typeof(jRegistration#>'{name,first}') IS DISTINCT FROM 'string'
+         OR jsonb_typeof(jRegistration#>'{name,last}') IS DISTINCT FROM 'string'
+         OR nullif(btrim(jRegistration#>>'{name,first}'), '') IS NULL
+         OR nullif(btrim(jRegistration#>>'{name,last}'), '') IS NULL
+         OR (jRegistration ? 'email' AND jsonb_typeof(jRegistration->'email') NOT IN ('string', 'null'))
+         OR (jRegistration ? 'consents' AND jsonb_typeof(jRegistration->'consents') IS DISTINCT FROM 'array') THEN
+        RETURN json_build_object('code', 400, 'body', json_build_object('error', 'invalid_request', 'error_description', 'Invalid parameter: registration'));
+      END IF;
 
-    IF vOtp IS NOT NULL THEN
-      vCodeHash := encode(hmac(vOtp || ':' || r.session_hash, GetSecretKey(), 'sha256'), 'hex');
+      IF EXISTS (SELECT FROM jsonb_array_elements(jRegistration->'consents') AS c WHERE jsonb_typeof(c) <> 'string') THEN
+        RETURN json_build_object('code', 400, 'body', json_build_object('error', 'invalid_request', 'error_description', 'Invalid parameter: consents'));
+      END IF;
+
+      SELECT coalesce(array_agg(DISTINCT c), ARRAY[]::text[]) INTO arConsents
+        FROM jsonb_array_elements_text(jRegistration->'consents') AS c;
+    ELSE
+      vOtp := NULLIF(pPayload->>'otp', '');
+
+      IF vOtp IS NOT NULL THEN
+        vCodeHash := encode(hmac(vOtp || ':' || r.session_hash, GetSecretKey(), 'sha256'), 'hex');
+      END IF;
+
+      IF r.code_hash IS NULL OR vCodeHash IS DISTINCT FROM r.code_hash THEN
+        UPDATE db.auth_challenge SET attempts = attempts + 1 WHERE id = r.id;
+
+        RETURN json_build_object('code', 403, 'body', json_build_object('error', 'insufficient_authorization', 'error_description', 'The code is not valid.',
+                                 'auth_session', vAuthSession, 'expires_in', greatest(ceil(extract(EPOCH FROM r.expires - clock_timestamp()))::integer, 1)));
+      END IF;
     END IF;
 
-    -- No code was sent for this auth_session (an unknown or unverified number):
-    -- every code is wrong, and is answered as one.
-    IF r.code_hash IS NULL OR vCodeHash IS DISTINCT FROM r.code_hash THEN
-      UPDATE db.auth_challenge SET attempts = attempts + 1 WHERE id = r.id;
+    uUserId := r.userid;
+    uScope := r.registration_scope;
 
-      RETURN json_build_object('code', 403, 'body', json_build_object('error', 'insufficient_authorization', 'error_description', 'The code is not valid.',
-                               'auth_session', vAuthSession, 'expires_in', greatest(ceil(extract(EPOCH FROM r.expires - Now()))::integer, 1)));
+    IF uScope IS NULL THEN
+      -- Consume a sign-in code before issuing an authorization code.
+      UPDATE db.auth_challenge SET spent = clock_timestamp() WHERE id = r.id;
     END IF;
-
-    -- One-time: spent before anything is issued for it.
-    UPDATE db.auth_challenge SET spent = Now() WHERE id = r.id;
 
     -- The code is issued as daemon.authorization_code issues it: the system
     -- client signs in, opens the user's session under a new db.oauth2 row of the
@@ -1191,17 +1254,79 @@ BEGIN
       RETURN json_build_object('error', json_build_object('code', 500, 'error', 'server_error', 'message', 'The system OAuth 2.0 client is not authorized.'));
     END IF;
 
+    IF uScope IS NOT NULL THEN
+      jDocuments := kernel.ChallengeRegistrationDocuments()::jsonb;
+      IF jsonb_typeof(jDocuments) IS DISTINCT FROM 'array' THEN
+        RAISE EXCEPTION 'The registration documents must be an array.';
+      END IF;
+
+      IF EXISTS (
+        SELECT FROM jsonb_array_elements(jDocuments) AS d
+         WHERE jsonb_typeof(d->'code') IS DISTINCT FROM 'string' OR nullif(d->>'code', '') IS NULL
+            OR jsonb_typeof(d->'required') IS DISTINCT FROM 'boolean'
+      ) OR (SELECT count(*) <> count(DISTINCT d->>'code') FROM jsonb_array_elements(jDocuments) AS d) THEN
+        RAISE EXCEPTION 'The registration documents must have unique codes and a required flag.';
+      END IF;
+
+      IF NOT bComplete OR EXISTS (
+        SELECT FROM jsonb_array_elements(jDocuments) AS d
+         WHERE (d->'required' = 'true'::jsonb AND NOT (d->>'code' = ANY(arConsents)))
+        UNION ALL
+        SELECT FROM unnest(arConsents) AS c
+         WHERE NOT EXISTS (SELECT FROM jsonb_array_elements(jDocuments) AS d WHERE d->>'code' = c)
+      ) THEN
+        IF NOT bComplete AND r.verified IS NULL THEN
+          UPDATE db.auth_challenge SET verified = clock_timestamp() WHERE id = r.id;
+        END IF;
+
+        PERFORM SignOut(vSystemSession);
+        RETURN json_build_object('code', 403, 'body', json_build_object('error', 'insufficient_authorization',
+                                 'auth_session', vAuthSession, 'expires_in', greatest(ceil(extract(EPOCH FROM r.expires - clock_timestamp()))::integer, 1),
+                                 'registration_required', true, 'documents', jDocuments));
+      END IF;
+
+      vPhone := pgp_sym_decrypt(r.registration_phone, vAuthSession);
+
+      -- A previous completion may have registered this number while the
+      -- documents were being read. Only a verified profile in this scope fits.
+      SELECT array_agg(id) INTO arUsers
+        FROM (SELECT u.id FROM db.user u
+              JOIN db.profile p ON p.userid = u.id AND p.scope = uScope AND p.phone_verified
+             WHERE u.type = 'U' AND u.phone = vPhone
+             ORDER BY u.id FOR UPDATE OF u, p) AS matches;
+
+      IF cardinality(arUsers) > 1 THEN
+        PERFORM SignOut(vSystemSession);
+        RETURN json_build_object('code', 403, 'body', json_build_object('error', 'access_denied', 'error_description', 'The user could not be signed in to this client.'));
+      END IF;
+
+      uUserId := arUsers[1];
+      IF uUserId IS NULL THEN
+        uUserId := kernel.ChallengeRegistration(vPhone, jRegistration->'name', nullif(jRegistration->>'email', ''), arConsents, pHost, pAgent);
+      END IF;
+
+      -- Lock the account before marking its profile. A changed or absent
+      -- number cannot be verified by this challenge.
+      PERFORM FROM db.user WHERE id = uUserId AND type = 'U' AND phone = vPhone FOR UPDATE;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'The registration returned no account for the verified phone.';
+      END IF;
+    END IF;
+
     nOAuth2 := CreateOAuth2(nAudience, r.scopes, 'offline', null, null);
 
     UPDATE db.oauth2 SET code_challenge = r.code_challenge WHERE id = nOAuth2;
 
-    vSession := GetSession(r.userid, nOAuth2, pAgent, pHost, true, false);
+    vSession := GetSession(uUserId, nOAuth2, pAgent, pHost, true, false);
 
     SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(GetErrorMessage());
 
     PERFORM SignOut(vSystemSession);
 
     IF vSession IS NULL THEN
+      IF uScope IS NOT NULL THEN
+        RAISE EXCEPTION 'ERR-40300: The registration session could not be opened.';
+      END IF;
       PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
       RETURN json_build_object('code', 403, 'body', json_build_object('error', 'access_denied', 'error_description', 'The user could not be signed in to this client.'));
     END IF;
@@ -1209,7 +1334,23 @@ BEGIN
     vCode := oauth2_current_code(vSession);
 
     IF vCode IS NULL THEN
+      IF uScope IS NOT NULL THEN
+        RAISE EXCEPTION 'Authorization code was not issued.';
+      END IF;
       RETURN json_build_object('error', json_build_object('code', 500, 'error', 'server_error', 'message', 'Authorization code was not issued.'));
+    END IF;
+
+    IF uScope IS NOT NULL THEN
+      IF (SELECT scope FROM db.session WHERE code = vSession) IS DISTINCT FROM uScope THEN
+        RAISE EXCEPTION 'ERR-40300: The registration scope has changed.';
+      END IF;
+
+      UPDATE db.profile SET phone_verified = true WHERE userid = uUserId AND scope = uScope;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'The registration profile was not available.';
+      END IF;
+
+      UPDATE db.auth_challenge SET spent = clock_timestamp(), registration_phone = null WHERE id = r.id;
     END IF;
 
     RETURN json_build_object('code', 200, 'body', json_build_object('authorization_code', vCode));
@@ -1273,28 +1414,30 @@ BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('auth_challenge:host:' || coalesce(host(pHost), '-')));
   PERFORM pg_advisory_xact_lock(hashtext('auth_challenge:phone:' || vPhoneHash));
 
+  tsRequest := clock_timestamp();
+
   -- Rows are kept as long as the longest window counts them.
-  DELETE FROM db.auth_challenge WHERE created < Now() - interval '1 day' AND expires < Now();
+  DELETE FROM db.auth_challenge WHERE created < tsRequest - interval '1 day' AND expires < tsRequest;
 
   -- Over a limit when the window already holds as many requests as it allows;
   -- the wait ends when the oldest of them leaves the window. Counted for any
   -- number, known or not, so the answer says nothing about the number.
-  SELECT max(ceil(extract(EPOCH FROM t.created + make_interval(secs => t.win) - Now()))::integer) INTO nRetry
+  SELECT max(ceil(extract(EPOCH FROM t.created + make_interval(secs => t.win) - tsRequest))::integer) INTO nRetry
     FROM (
       (SELECT c.created, nInterval AS win FROM db.auth_challenge c
-        WHERE c.phone_hash = vPhoneHash AND c.created > Now() - make_interval(secs => nInterval)
+        WHERE c.phone_hash = vPhoneHash AND c.created > tsRequest - make_interval(secs => nInterval)
         ORDER BY c.created DESC OFFSET 0 LIMIT 1)
       UNION ALL
       (SELECT c.created, 3600 FROM db.auth_challenge c
-        WHERE c.phone_hash = vPhoneHash AND c.created > Now() - interval '1 hour'
+        WHERE c.phone_hash = vPhoneHash AND c.created > tsRequest - interval '1 hour'
         ORDER BY c.created DESC OFFSET nPerHour - 1 LIMIT 1)
       UNION ALL
       (SELECT c.created, 86400 FROM db.auth_challenge c
-        WHERE c.phone_hash = vPhoneHash AND c.created > Now() - interval '1 day'
+        WHERE c.phone_hash = vPhoneHash AND c.created > tsRequest - interval '1 day'
         ORDER BY c.created DESC OFFSET nPerDay - 1 LIMIT 1)
       UNION ALL
       (SELECT c.created, 3600 FROM db.auth_challenge c
-        WHERE c.host = pHost AND c.created > Now() - interval '1 hour'
+        WHERE c.host = pHost AND c.created > tsRequest - interval '1 hour'
         ORDER BY c.created DESC OFFSET nHostPerHour - 1 LIMIT 1)
     ) AS t;
 
@@ -1302,25 +1445,47 @@ BEGIN
     RETURN json_build_object('code', 429, 'body', json_build_object('error', 'slow_down', 'error_description', 'Too many code requests. Try again later.'), 'retry_after', greatest(nRetry, 1));
   END IF;
 
-  -- The user whose number this is, verified in a profile of the requested scope.
+  -- Resolve aliases to the same scope for the profile lookup.
+  SELECT array_agg(scope) INTO arScopeIds
+    FROM (SELECT id AS scope FROM db.scope WHERE code = ANY(arScopes)
+          UNION
+          SELECT scope FROM db.scope_alias WHERE code = ANY(arScopes)) AS s;
+
   SELECT array_agg(DISTINCT u.id), min(l.code) INTO arUsers, vLocale
     FROM db.user u
          INNER JOIN db.profile p ON p.userid = u.id AND p.phone_verified
          INNER JOIN db.locale l ON l.id = p.locale
    WHERE u.phone = vPhone
      AND u.type = 'U'
-     AND p.scope IN (SELECT s.id FROM db.scope s WHERE s.code = ANY(arScopes)
-                      UNION
-                     SELECT a.scope FROM db.scope_alias a WHERE a.code = ANY(arScopes));
+     AND p.scope = ANY(arScopeIds);
 
   IF cardinality(arUsers) = 1 THEN
     uUserId := arUsers[1];
+  ELSIF arUsers IS NULL AND bRegistration AND cardinality(arScopeIds) = 1 THEN
+    uScope := arScopeIds[1];
+
+    nRegisterPerHour := coalesce(NULLIF(greatest(RegGetValueInteger('CURRENT_CONFIG', cKey, 'RegisterPerHour', null), 0), 0), 100);
+    PERFORM pg_advisory_xact_lock(hashtext('auth_challenge'), hashtext('registration'));
+
+    tsRequest := clock_timestamp();
+
+    -- Count only successfully queued registration codes across this database.
+    -- Completed challenges still count until the window elapses.
+    IF EXISTS (
+      SELECT FROM db.auth_challenge
+       WHERE registration_scope IS NOT NULL AND code_hash IS NOT NULL
+         AND created > tsRequest - interval '1 hour'
+       OFFSET nRegisterPerHour - 1 LIMIT 1
+    ) THEN
+      uScope := null;
+      PERFORM WriteToEventLog('M', 5003, 'notification.sms', 'limit', 'The hourly limit for registration codes was reached.');
+    END IF;
   END IF;
 
   vAuthSession := url_encode(gen_random_bytes(32));
   vSessionHash := encode(digest(vAuthSession, 'sha256'), 'hex');
 
-  IF uUserId IS NOT NULL THEN
+  IF uUserId IS NOT NULL OR uScope IS NOT NULL THEN
     -- 56 random bits: the bias of the modulo stays below 10^-7 for 9 digits.
     vOtp := lpad(((('x' || encode(gen_random_bytes(7), 'hex'))::bit(56)::bigint) % (10::bigint ^ nLength)::bigint)::text, nLength, '0');
 
@@ -1333,8 +1498,6 @@ BEGIN
     IF vHashCode IS NOT NULL THEN
       vMessage := concat(vMessage, E'\n\n\n\n', vHashCode);
     END IF;
-
-    vProfile := RegGetValueString('CURRENT_CONFIG', 'CONFIG\CurrentProject\SMS', 'Address', uUserId);
 
     -- The SMS is sent in a session of the system client, as the codes of
     -- password recovery are.
@@ -1349,7 +1512,15 @@ BEGIN
     IF vSystemSession IS NULL THEN
       PERFORM WriteToEventLog('E', 5000, 'exception', 'error', 'The system OAuth 2.0 client cannot sign in: no sign-in code was sent.');
     ELSE
-      IF SendSMS(null, vProfile, vMessage, uUserId) IS NOT NULL THEN
+      IF uUserId IS NOT NULL THEN
+        vProfile := RegGetValueString('CURRENT_CONFIG', 'CONFIG\CurrentProject\SMS', 'Address', uUserId);
+        uSms := SendSMS(null, vProfile, vMessage, uUserId);
+      ELSE
+        vProfile := RegGetValueString('CURRENT_CONFIG', 'CONFIG\CurrentProject\SMS', 'Address');
+        uSms := SendSMSToPhone(null, vProfile, vMessage, vPhone);
+      END IF;
+
+      IF uSms IS NOT NULL THEN
         vCodeHash := encode(hmac(vOtp || ':' || vSessionHash, GetSecretKey(), 'sha256'), 'hex');
       END IF;
 
@@ -1357,8 +1528,11 @@ BEGIN
     END IF;
   END IF;
 
-  INSERT INTO db.auth_challenge (session_hash, audience, phone_hash, userid, code_hash, code_challenge, scopes, host, expires)
-  VALUES (vSessionHash, nAudience, vPhoneHash, CASE WHEN vCodeHash IS NOT NULL THEN uUserId END, vCodeHash, vCodeChallenge, arScopes, pHost, Now() + make_interval(secs => nLifetime));
+  INSERT INTO db.auth_challenge (session_hash, audience, phone_hash, userid, code_hash, code_challenge, scopes, host, created, expires, registration_phone, registration_scope)
+  VALUES (vSessionHash, nAudience, vPhoneHash, CASE WHEN vCodeHash IS NOT NULL THEN uUserId END,
+          vCodeHash, vCodeChallenge, arScopes, pHost, tsRequest, tsRequest + make_interval(secs => nLifetime),
+          CASE WHEN uScope IS NOT NULL AND vCodeHash IS NOT NULL THEN pgp_sym_encrypt(vPhone, vAuthSession) END,
+          CASE WHEN vCodeHash IS NOT NULL THEN uScope END);
 
   RETURN json_build_object('code', 403, 'body', json_build_object('error', 'insufficient_authorization', 'error_description', 'Enter the code sent by SMS.',
                            'auth_session', vAuthSession, 'expires_in', nLifetime));

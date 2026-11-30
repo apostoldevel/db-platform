@@ -108,7 +108,8 @@ CREATE TABLE oauth2.audience (
     hash        text NOT NULL,
     name        text,
     public_client boolean NOT NULL DEFAULT false,
-    authorization_challenge boolean NOT NULL DEFAULT false
+    authorization_challenge boolean NOT NULL DEFAULT false,
+    challenge_registration  boolean NOT NULL DEFAULT false
 );
 
 COMMENT ON TABLE oauth2.audience IS 'JWT audience (OAuth 2.0 client credentials). Binds a provider and application together with a client_id/client_secret pair.';
@@ -123,6 +124,7 @@ COMMENT ON COLUMN oauth2.audience.hash IS 'Bcrypt/md5-crypt hash of the secret f
 COMMENT ON COLUMN oauth2.audience.name IS 'Human-readable display name.';
 COMMENT ON COLUMN oauth2.audience.public_client IS 'Public client (RFC 6749 §2.1): not authenticated by its secret. Such a client exchanges an authorization code only with PKCE and refreshes tokens; every other grant is refused to it.';
 COMMENT ON COLUMN oauth2.audience.authorization_challenge IS 'The client may sign a user in with a one-time code sent by SMS (daemon.authorization_challenge). Off by default.';
+COMMENT ON COLUMN oauth2.audience.challenge_registration IS 'Allows registration by SMS when authorization challenges and the registration hooks are enabled. Off by default.';
 
 CREATE UNIQUE INDEX ON oauth2.audience (provider, code);
 

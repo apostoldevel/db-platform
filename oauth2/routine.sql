@@ -475,6 +475,60 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, public, pg_temp;
 
 --------------------------------------------------------------------------------
+-- ChallengeRegistrationAvailable ----------------------------------------------
+--------------------------------------------------------------------------------
+
+/**
+ * @brief Check whether both configuration routines for SMS registration are installed.
+ * @return {boolean} true when the two hooks have the expected signatures
+ * @since 1.2.49
+ */
+CREATE OR REPLACE FUNCTION ChallengeRegistrationAvailable()
+RETURNS boolean
+AS $$
+  SELECT EXISTS (SELECT FROM pg_proc WHERE oid = to_regprocedure('kernel.ChallengeRegistrationDocuments()')
+                   AND prokind = 'f' AND NOT proretset AND prorettype = 'json'::regtype)
+     AND EXISTS (SELECT FROM pg_proc WHERE oid = to_regprocedure('kernel.ChallengeRegistration(text,jsonb,text,text[],inet,text)')
+                   AND prokind = 'f' AND NOT proretset AND prorettype = 'uuid'::regtype);
+$$ LANGUAGE sql STABLE
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- SetAudienceChallengeRegistration --------------------------------------------
+--------------------------------------------------------------------------------
+
+/**
+ * @brief Set or clear registration by SMS for an internal OAuth 2.0 client.
+ * @param {text} pCode - Client identifier
+ * @param {boolean} pEnabled - Whether to allow registration
+ * @return {boolean} true when the client was updated; enabling requires authorization challenges and both hooks
+ * @throws AccessDenied - When the caller is not an administrator
+ * @since 1.2.49
+ */
+CREATE OR REPLACE FUNCTION SetAudienceChallengeRegistration (
+  pCode         text,
+  pEnabled      boolean DEFAULT true
+) RETURNS       boolean
+AS $$
+BEGIN
+  IF session_user <> 'kernel' THEN
+    IF NOT IsUserRole(GetGroup('administrator')) THEN
+      PERFORM AccessDenied();
+    END IF;
+  END IF;
+
+  UPDATE oauth2.audience
+     SET challenge_registration = coalesce(pEnabled, false)
+   WHERE id = GetInternalAudience(pCode)
+     AND (NOT coalesce(pEnabled, false) OR (authorization_challenge AND ChallengeRegistrationAvailable()));
+
+  RETURN FOUND;
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- FUNCTION GetAudience --------------------------------------------------------
 --------------------------------------------------------------------------------
 
