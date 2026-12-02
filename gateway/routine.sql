@@ -495,16 +495,30 @@ $$ LANGUAGE plpgsql STABLE
  *        value taken from its own parameters. Nothing is stored: the barrier is daemon.call,
  *        which refuses a call that ends under another session or user than
  *        the request's.
+ *
+ *        pEndsSession declares that the function may end the session of the
+ *        request itself (a user closing their own account): daemon.call then
+ *        accepts a call after which that session is gone and no other
+ *        session or user is in place, and clears the request's context as
+ *        daemon.signout does (see daemon.call). Without it such a call is
+ *        refused as before. The flag is kept in the registry
+ *        (GatewayFunctionEndsSession) and follows the latest registration:
+ *        a repeat without it clears it. Registry data under CURRENT_CONFIG is
+ *        writable by an administrator (api.registry_write): the flag is as
+ *        trusted as the administrator; daemon.call reads it only for a form
+ *        in gateway.function.
  * @param {text} pSignature - name(type, …), with or without the api. prefix
  * @param {text} pLevel - session | administrator
  * @param {boolean} pSystemContext - the body may enter and leave the system context
+ * @param {boolean} pEndsSession - a call may end the session of the request
  * @return {void}
- * @since 1.2.31
+ * @since 1.2.51
  */
 CREATE OR REPLACE FUNCTION RegisterGatewayFunction (
   pSignature        text,
-  pLevel            text DEFAULT 'session',
-  pSystemContext    boolean DEFAULT false
+  pLevel            text,
+  pSystemContext    boolean,
+  pEndsSession      boolean
 ) RETURNS           void
 AS $$
 DECLARE
@@ -568,8 +582,81 @@ BEGIN
 
   INSERT INTO gateway.function (signature, name, level) VALUES (vSignature, vName, pLevel)
     ON CONFLICT (signature) DO UPDATE SET level = EXCLUDED.level;
+
+  IF coalesce(pEndsSession, false) THEN
+    PERFORM RegSetValueBoolean('CURRENT_CONFIG', GatewayEndsSessionKey(), vSignature, true, null);
+  ELSIF GatewayFunctionEndsSession(vSignature) THEN
+    PERFORM RegDeleteKeyValue('CURRENT_CONFIG', GatewayEndsSessionKey(), vSignature, null);
+  END IF;
 END;
 $$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- RegisterGatewayFunction -----------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Opens a function of schema api to daemon.call — the form without
+ *        pEndsSession: the function may not end the session of the request
+ *        (a flag left by an earlier registration is cleared).
+ * @param {text} pSignature - name(type, …), with or without the api. prefix
+ * @param {text} pLevel - session | administrator
+ * @param {boolean} pSystemContext - the body may enter and leave the system context
+ * @return {void}
+ * @see RegisterGatewayFunction(text, text, boolean, boolean)
+ * @since 1.2.31
+ */
+CREATE OR REPLACE FUNCTION RegisterGatewayFunction (
+  pSignature        text,
+  pLevel            text DEFAULT 'session',
+  pSystemContext    boolean DEFAULT false
+) RETURNS           void
+AS $$
+BEGIN
+  PERFORM RegisterGatewayFunction(pSignature, pLevel, pSystemContext, false);
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- GatewayEndsSessionKey -------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief The registry key (under CURRENT_CONFIG) that holds the functions
+ *        registered with pEndsSession: one boolean value per function, named
+ *        by its signature as gateway.function keeps it.
+ * @return {text}
+ * @since 1.2.51
+ */
+CREATE OR REPLACE FUNCTION GatewayEndsSessionKey (
+) RETURNS       text
+AS $$
+BEGIN
+  RETURN 'CONFIG\Gateway\EndsSession';
+END;
+$$ LANGUAGE plpgsql IMMUTABLE
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- GatewayFunctionEndsSession --------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Whether a function open to daemon.call was registered with
+ *        pEndsSession: a call of it may end the session of the request.
+ * @param {text} pSignature - Signature as gateway.function keeps it: name(type, …)
+ * @return {boolean}
+ * @since 1.2.51
+ */
+CREATE OR REPLACE FUNCTION GatewayFunctionEndsSession (
+  pSignature    text
+) RETURNS       boolean
+AS $$
+BEGIN
+  RETURN coalesce(RegGetValueBoolean('CURRENT_CONFIG', GatewayEndsSessionKey(), pSignature, null), false);
+END;
+$$ LANGUAGE plpgsql STABLE
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;
 
@@ -577,7 +664,8 @@ $$ LANGUAGE plpgsql
 -- UnregisterGatewayFunction ---------------------------------------------------
 --------------------------------------------------------------------------------
 /**
- * @brief Closes a function to daemon.call again.
+ * @brief Closes a function to daemon.call again (and drops its pEndsSession
+ *        flag, since 1.2.51).
  * @param {text} pSignature - name(type, …), with or without the api. prefix
  * @return {void}
  * @since 1.2.31
@@ -586,9 +674,16 @@ CREATE OR REPLACE FUNCTION UnregisterGatewayFunction (
   pSignature    text
 ) RETURNS       void
 AS $$
+DECLARE
+  vSignature    text;
 BEGIN
-  DELETE FROM gateway.function
-   WHERE signature = regexp_replace(coalesce(to_regprocedure(CASE WHEN pSignature LIKE 'api.%' THEN pSignature ELSE 'api.' || pSignature END)::regprocedure::text, pSignature), '^api\.', '');
+  vSignature := regexp_replace(coalesce(to_regprocedure(CASE WHEN pSignature LIKE 'api.%' THEN pSignature ELSE 'api.' || pSignature END)::regprocedure::text, pSignature), '^api\.', '');
+
+  DELETE FROM gateway.function WHERE signature = vSignature;
+
+  IF GatewayFunctionEndsSession(vSignature) THEN
+    PERFORM RegDeleteKeyValue('CURRENT_CONFIG', GatewayEndsSessionKey(), vSignature, null);
+  END IF;
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER

@@ -2881,7 +2881,13 @@ $$ LANGUAGE plpgsql
  *        A form registered at the administrator level is refused to others.
  *        A call that leaves another session or user in place than the
  *        request's is refused after the fact (ERR-403-012) — the caller's
- *        rollback to its savepoint undoes it.
+ *        rollback to its savepoint undoes it. One exception (since 1.2.51):
+ *        a form registered with pEndsSession (a user closing their own
+ *        account) may end the session of the request — accepted when that
+ *        session no longer exists after the call and neither another
+ *        session nor another user is in place; the context of the request
+ *        is then cleared as daemon.signout clears it: a later daemon.call
+ *        refuses (ERR-403-011), daemon.end completes the journal line.
  * @param {text} pFunction - Function name in schema api, without the schema
  * @param {jsonb} pArgs - Object of arguments
  * @return {SETOF json} - One element per row: an object for a row type, the value for a scalar, null for void
@@ -2899,7 +2905,10 @@ DECLARE
 
   uOid          oid;
 
+  bEndsSession  boolean;
+
   vLevel        text;
+  vSignature    text;
   vSQL          text;
   vArgs         text;
 
@@ -2928,7 +2937,7 @@ BEGIN
   SELECT coalesce(array_agg(k), '{}') INTO arGiven FROM jsonb_object_keys(pArgs) AS k;
 
   FOR f IN
-    SELECT g.level, to_regprocedure('api.' || g.signature) AS oid
+    SELECT g.signature, g.level, to_regprocedure('api.' || g.signature) AS oid
       FROM gateway.function g
      WHERE g.name = pFunction
   LOOP
@@ -2944,6 +2953,7 @@ BEGIN
 
       uOid := f.oid;
       vLevel := f.level;
+      vSignature := f.signature;
     END IF;
   END LOOP;
 
@@ -2989,6 +2999,30 @@ BEGIN
   -- run time, whatever the depth or the form of the call that would do it
   -- (RegisterGatewayFunction's look at the body is a hint, not the barrier)
   IF current_session() IS DISTINCT FROM r.session OR current_userid()::text IS DISTINCT FROM r.context->>'user' THEN
+    -- a form registered with pEndsSession may end the request's own session
+    -- (a user closing their own account): only when that session is gone
+    -- (begin verified it in this transaction, so it was closed in it) and
+    -- what the connection is left with is no session and no user, or the
+    -- request's own — never another identity. A session closed by another
+    -- transaction between begin and this check reads the same way: the
+    -- call is then accepted with no identity left, as after a sign-out
+    -- the flag is read here only: a cold path (CURRENT_CONFIG, no user)
+    bEndsSession := GatewayFunctionEndsSession(vSignature);
+
+    IF bEndsSession
+       AND NOT EXISTS (SELECT FROM db.session WHERE code = r.session)
+       AND coalesce(GetCurrentSession(), r.session) = r.session
+       AND coalesce(GetCurrentUserId()::text, r.context->>'user') = r.context->>'user'
+    THEN
+      -- as daemon.signout: no identity outlives the call, and a later
+      -- daemon.call of this request refuses (ERR-403-011)
+      PERFORM SetErrorMessage('');
+      PERFORM ResetGatewayVars();
+      UPDATE gateway.request SET context = '{}' WHERE pid = r.pid AND xid = r.xid;
+
+      RETURN;
+    END IF;
+
     PERFORM GatewayFunctionNotOpen(pFunction);
   END IF;
 
