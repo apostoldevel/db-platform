@@ -254,6 +254,7 @@ BEGIN
   PERFORM RegisterRouteGuard('locales', 'GuardRead', ARRAY['GET']);
   PERFORM RegisterRouteGuard('me', 'GuardSession', ARRAY['GET', 'PATCH']);
   PERFORM RegisterRouteGuard('me/event-log', 'GuardSession', ARRAY['GET']);
+  PERFORM RegisterRouteGuard('me/signout', 'GuardSession', ARRAY['POST']);
   PERFORM RegisterRouteGuard('messages', 'GuardSession', ARRAY['GET', 'PATCH', 'POST']);
   PERFORM RegisterRouteGuard('methods', 'GuardAdministrator', ARRAY['DELETE', 'GET', 'PATCH', 'POST', 'PUT']);
   PERFORM RegisterRouteGuard('notices', 'GuardSession', ARRAY['GET', 'POST']);
