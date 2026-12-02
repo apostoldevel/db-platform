@@ -140,11 +140,13 @@ User management, authentication, authorization, sessions, and access control. Th
 
 ### ACL & Roles (~10)
 
-`acl`, `GetAccessControlListMask`, `CheckAccessControlList`, `chmod`, `SubstituteUser`, `IsUserRole`, `IsAdmin`, `IsAdminOrBot` (1.2.39), `is_admin`, `EnterSystemContext`, `LeaveSystemContext`.
+`acl`, `GetAccessControlListMask`, `CheckAccessControlList`, `chmod`, `SubstituteUser`, `IsUserRole`, `IsAdmin`, `IsAdminOrBot` (1.2.39), `CanPassReadOnly`, `IsReservedUser` (1.2.50), `is_admin`, `EnterSystemContext`, `LeaveSystemContext`.
 
 `IsPublicClientSession(pSession)` (1.2.39) — true for a session issued to a public application (`oauth2.application` type `W` web or `N` native) and for a session of any audience whose owner is the user of such a client; false, never `NULL`, for every other one. Two places use the predicate and must agree: `SubstituteUser` (a session of a public client goes only to `apibot` or back to its own owner) and the gates of `api.send_message` / `send_mail` / `send_sms` / `send_push` / `send_push_data` (see [document](../entity/object/document/INDEX.md): such a session sends only as a member of group `message`).
 
 `IsOAuth2ClientUser(uuid)` (1.2.45) — true for the account an OAuth 2.0 client signs in as (its username is an `oauth2.audience.code`, compared without regard to case); false, never `NULL`, for every other one. For any caller but a kernel connection, `UpdateUser` refuses such an account whole and `UpdateProfile` refuses its name and picture (`ERR-400-052`, as for a read-only account), and `SetPassword` refuses it once it has a password (the first one is set by `CreateUser`). The platform administrator is refused too: the account mirrors its audience.
+
+`CanPassReadOnly(pUserId = NULL)` (1.2.50) — whether the caller passes a `ReadOnlyError` refusal: a platform administrator (`IsAdmin`) that is not read-only itself, and the account named (if any) is not `IsReservedUser` — the built-in accounts (`system`, `administrator`, `guest`, `daemon`, `apibot`, `mailbot`) and the account of an OAuth 2.0 client (by the audience's code or name). `UpdateUser`, `UpdateProfile` (name, picture) and `SetPassword` refuse a read-only account to everyone else; a read-only administrator changes neither itself nor another read-only account. The OAuth 2.0 client branch stays refused to all.
 
 `EnterSystemContext` / `LeaveSystemContext` are a pair: server-side code that must
 act with more authority than its caller signs in as the system client, substitutes

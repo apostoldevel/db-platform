@@ -62,7 +62,7 @@ GRANT SELECT ON api.file_data TO administrator;
  * @param {text} pDone - Success callback function name
  * @param {text} pFail - Failure callback function name
  * @return {SETOF api.file} - The created or updated file record
- * @throws ReadOnlyError - When the session's account is read-only and is neither an administrator nor apibot
+ * @throws ReadOnlyError - When the session's account is read-only and is not apibot (a read-only administrator is refused too, CanPassReadOnly)
  * @throws AccessDenied - When the file exists and the session holds no write bit on it (CheckFileAccess), when pOwner names a user other than the session's own (new file) or the current owner (existing file) and the session is not privileged, or the entry lands under /public and the session may not publish (CheckFilePublish)
  * @see SetFile, NewFilePath, CheckFileAccess
  * @since 1.0.0
@@ -91,10 +91,13 @@ DECLARE
   vRoot     text;
   uOwner    uuid;
 BEGIN
-  -- A read-only account stores no file. Administrators and the bot apibot
-  -- (itself read-only) are the database's own writers and keep the right.
-  IF session_user <> 'kernel' AND NOT IsAdminOrBot()
-     AND coalesce((SELECT readonly FROM db.user WHERE id = current_userid() AND type = 'U'), false) THEN
+  -- A read-only account stores no file. The bot apibot (itself read-only) is
+  -- the database's own writer and keeps the right; an administrator passes
+  -- only when it is not read-only itself (CanPassReadOnly).
+  IF session_user <> 'kernel'
+     AND coalesce((SELECT readonly FROM db.user WHERE id = current_userid() AND type = 'U'), false)
+     AND NOT CanPassReadOnly()
+     AND NOT EXISTS (SELECT FROM db.user WHERE id = current_userid() AND type = 'U' AND lower(username) = 'apibot') THEN
     PERFORM ReadOnlyError();
   END IF;
 
@@ -240,7 +243,7 @@ $$ LANGUAGE plpgsql
  *
  * @param {uuid} pId - File identifier to delete
  * @return {boolean} - TRUE if the file was deleted
- * @throws ReadOnlyError - When the session's account is read-only and is neither an administrator nor apibot
+ * @throws ReadOnlyError - When the session's account is read-only and is not apibot (a read-only administrator is refused too, CanPassReadOnly)
  * @throws AccessDenied - When the file exists and the session holds no write bit on it
  * @see DeleteFile, CheckFileAccess
  * @since 1.0.0
@@ -251,8 +254,10 @@ CREATE OR REPLACE FUNCTION api.delete_file (
 AS $$
 BEGIN
   -- A read-only account deletes no file, as it stores none (api.set_file).
-  IF session_user <> 'kernel' AND NOT IsAdminOrBot()
-     AND coalesce((SELECT readonly FROM db.user WHERE id = current_userid() AND type = 'U'), false) THEN
+  IF session_user <> 'kernel'
+     AND coalesce((SELECT readonly FROM db.user WHERE id = current_userid() AND type = 'U'), false)
+     AND NOT CanPassReadOnly()
+     AND NOT EXISTS (SELECT FROM db.user WHERE id = current_userid() AND type = 'U' AND lower(username) = 'apibot') THEN
     PERFORM ReadOnlyError();
   END IF;
 

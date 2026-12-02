@@ -2911,7 +2911,8 @@ DECLARE
 BEGIN
   SELECT * INTO r FROM gateway.request WHERE pid = pg_backend_pid() AND xid = txid_current();
 
-  IF NOT FOUND THEN
+  -- not found, or its session already closed by daemon.signout
+  IF NOT FOUND OR r.context->>'session' IS DISTINCT FROM r.session THEN
     PERFORM GatewayRequestNotOpen();
   END IF;
 
@@ -3069,6 +3070,59 @@ BEGIN
   DELETE FROM gateway.request WHERE pid = r.pid AND xid = r.xid;
 
   log_id := r.log;
+END;
+$$ LANGUAGE plpgsql
+  SECURITY DEFINER
+  SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- daemon.signout --------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Signs out of the session of the request opened by daemon.begin in
+ *        this transaction: the session the Bearer token was verified for is
+ *        closed and its tokens revoked, with the same right check as
+ *        api.signout (SessionOut). api.signout cannot be reached through
+ *        daemon.call, which refuses a call that ends under another session
+ *        than the request's; this is its road on /api/v2:
+ *          begin(token, …, 'POST', '/api/v2/…') → signout() → end(200).
+ *
+ *        Raises on a refusal (no request open, the session already closed,
+ *        no right to log out): the caller rolls back to its savepoint and
+ *        passes the text to daemon.end. After it the request has no session:
+ *        daemon.call refuses (ERR-403-011), daemon.end completes the journal
+ *        line as usual.
+ * @param {boolean} pCloseAll - Close every session of the user
+ * @return {boolean} - true
+ * @since 1.2.50
+ */
+CREATE OR REPLACE FUNCTION daemon.signout (
+  pCloseAll     boolean DEFAULT false
+) RETURNS       boolean
+AS $$
+DECLARE
+  r             record;
+BEGIN
+  SELECT * INTO r FROM gateway.request WHERE pid = pg_backend_pid() AND xid = txid_current() FOR UPDATE;
+
+  IF NOT FOUND OR r.context->>'session' IS DISTINCT FROM r.session THEN
+    PERFORM GatewayRequestNotOpen();
+  END IF;
+
+  PERFORM ResetGatewayVars();
+  PERFORM SetGatewayContext(r.context);
+
+  IF NOT SessionOut(r.session, coalesce(pCloseAll, false)) THEN
+    PERFORM GatewayRequestNotOpen();
+  END IF;
+
+  -- SessionClose leaves its text in the session-level error message: a later
+  -- request on a pooled connection must not read it
+  PERFORM SetErrorMessage('');
+  PERFORM ResetGatewayVars();
+  UPDATE gateway.request SET context = '{}' WHERE pid = r.pid AND xid = r.xid;
+
+  RETURN true;
 END;
 $$ LANGUAGE plpgsql
   SECURITY DEFINER

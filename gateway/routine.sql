@@ -481,20 +481,36 @@ $$ LANGUAGE plpgsql STABLE
  *        form of the same name whose keys are the same set as a registered
  *        one — daemon.call chooses a form by its keys and could not tell them
  *        apart.
+ *
+ *        pSystemContext admits one exception to the look at the body: a
+ *        function that raises its rights for part of its work through the
+ *        pair EnterSystemContext / LeaveSystemContext, which puts the
+ *        caller's session back when it leaves. With it the body may call
+ *        those two, and must call both; every other session switch is
+ *        refused as without it, and so is the flag on a body that calls
+ *        neither. The look at the body sees names, not arguments: such a
+ *        function calls EnterSystemContext with its defaults and passes
+ *        LeaveSystemContext only the handle that call returned — never a
+ *        value taken from its own parameters. Nothing is stored: the barrier is daemon.call,
+ *        which refuses a call that ends under another session or user than
+ *        the request's.
  * @param {text} pSignature - name(type, …), with or without the api. prefix
  * @param {text} pLevel - session | administrator
+ * @param {boolean} pSystemContext - the body may enter and leave the system context
  * @return {void}
  * @since 1.2.31
  */
 CREATE OR REPLACE FUNCTION RegisterGatewayFunction (
-  pSignature    text,
-  pLevel        text DEFAULT 'session'
-) RETURNS       void
+  pSignature        text,
+  pLevel            text DEFAULT 'session',
+  pSystemContext    boolean DEFAULT false
+) RETURNS           void
 AS $$
 DECLARE
   uOid          oid;
   vName         text;
   vSignature    text;
+  vBody         text;
   arKeys        text[];
   r             record;
 BEGIN
@@ -519,9 +535,23 @@ BEGIN
 
   -- a function that opens or switches a session is never open either,
   -- whatever its name: the session of a /api/v2 request is daemon.begin's
-  IF regexp_like(regexp_replace(regexp_replace((SELECT prosrc FROM pg_proc WHERE oid = uOid), '--[^\n]*', '', 'g'), '/\*.*?\*/', '', 'g'),
-                 '\m(SubstituteUser|SignIn|Login|SessionIn|SetCurrentUserId|SetSessionUserId|SetCurrentSession|SetAccessMode|EnterSystemContext|LeaveSystemContext|Authenticate|Authorize|CheckSession|GetAccessToken|GetSession|SessionOut|SessionClose|SignOut)"?\s*\(', 'i') THEN
+  vBody := regexp_replace(regexp_replace((SELECT prosrc FROM pg_proc WHERE oid = uOid), '--[^\n]*', '', 'g'), '/\*.*?\*/', '', 'g');
+
+  IF regexp_like(vBody, '\m(SubstituteUser|SignIn|Login|SessionIn|SetCurrentUserId|SetSessionUserId|SetCurrentSession|SetAccessMode|Authenticate|Authorize|CheckSession|GetAccessToken|GetSession|SessionOut|SessionClose|SignOut)"?\s*\(', 'i') THEN
     RAISE EXCEPTION 'RegisterGatewayFunction: api.% opens or switches a session and is never open to the gateway', vName;
+  END IF;
+
+  -- the system context: only when declared, and only as a pair
+  IF regexp_like(vBody, '\m(EnterSystemContext|LeaveSystemContext)"?\s*\(', 'i') THEN
+    IF NOT coalesce(pSystemContext, false) THEN
+      RAISE EXCEPTION 'RegisterGatewayFunction: api.% opens or switches a session and is never open to the gateway', vName;
+    END IF;
+
+    IF NOT (regexp_like(vBody, '\mEnterSystemContext"?\s*\(', 'i') AND regexp_like(vBody, '\mLeaveSystemContext"?\s*\(', 'i')) THEN
+      RAISE EXCEPTION 'RegisterGatewayFunction: api.% enters the system context without leaving it, or leaves without entering', vName;
+    END IF;
+  ELSIF coalesce(pSystemContext, false) THEN
+    RAISE EXCEPTION 'RegisterGatewayFunction: api.% does not enter the system context, pSystemContext is not needed', vName;
   END IF;
 
   vSignature := regexp_replace(uOid::regprocedure::text, '^api\.', '');

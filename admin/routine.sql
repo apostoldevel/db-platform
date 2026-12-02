@@ -114,7 +114,7 @@ $$ LANGUAGE plpgsql
  * @param {bool} pPhoneVerified - Whether the phone is verified
  * @param {text} pPicture - URL to user avatar/picture
  * @return {boolean} true if a row was updated
- * @throws ReadOnlyError - When the account is read-only or belongs to an OAuth 2.0 client and the call changes its name or picture to a different value (not on a kernel connection)
+ * @throws ReadOnlyError - When the account belongs to an OAuth 2.0 client, or is read-only and the caller does not pass it (CanPassReadOnly), and the call changes its name or picture to a different value (not on a kernel connection)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION UpdateProfile (
@@ -136,9 +136,12 @@ BEGIN
   -- OAuth 2.0 client, stay as they are, as its other data do in UpdateUser; the
   -- locale, area and interface may change. A value equal to the stored one is
   -- no change: a form that sends the whole profile back with a new locale passes.
+  -- A platform administrator that is not read-only itself changes a read-only
+  -- account that is not one of the platform's own (CanPassReadOnly).
   IF session_user <> 'kernel'
      AND num_nonnulls(pFamilyName, pGivenName, pPatronymicName, pPicture) > 0
-     AND (coalesce((SELECT readonly FROM db.user WHERE id = pUserId AND type = 'U'), false) OR IsOAuth2ClientUser(pUserId))
+     AND ((coalesce((SELECT readonly FROM db.user WHERE id = pUserId AND type = 'U'), false) AND NOT CanPassReadOnly(pUserId))
+       OR IsOAuth2ClientUser(pUserId))
      AND EXISTS (
        SELECT FROM db.profile p
         WHERE p.userid = pUserId AND p.scope = pScope
@@ -4011,6 +4014,73 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- IsReservedUser --------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Tells the accounts the platform keeps for itself: the built-in ones
+ *        (system, administrator, guest, daemon, apibot, mailbot) and the
+ *        account of an OAuth 2.0 client — by the audience's code (its
+ *        client_id, IsOAuth2ClientUser) or by its name, as the user trigger
+ *        marks it read-only. No administrator changes them through the API.
+ * @param {uuid} pUserId - User identifier
+ * @return {boolean} - false (never NULL) for any other account, or no account
+ * @see CanPassReadOnly
+ * @since 1.2.50
+ */
+CREATE OR REPLACE FUNCTION IsReservedUser (
+  pUserId       uuid
+) RETURNS       boolean
+AS $$
+  SELECT EXISTS (SELECT FROM db.user u
+                  WHERE u.id = pUserId
+                    AND u.type = 'U'
+                    AND (lower(u.username) IN ('system', 'administrator', 'guest', 'daemon', 'apibot', 'mailbot')
+                      OR EXISTS (SELECT FROM oauth2.audience a WHERE lower(a.name) = lower(u.username) OR lower(a.code) = lower(u.username))));
+$$ LANGUAGE sql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- CanPassReadOnly -------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Whether the caller passes a ReadOnlyError refusal: the caller is a
+ *        platform administrator (IsAdmin, the group administrator — not an
+ *        administrator of a tenant or of an area) and is not read-only
+ *        itself, and the account to be changed, when named, is not one the
+ *        platform keeps for itself (IsReservedUser). A read-only
+ *        administrator passes nothing: it changes neither itself nor another
+ *        read-only account.
+ * @param {uuid} pUserId - The read-only account to be changed; NULL when the
+ *        refusal is about the caller's own flag
+ * @return {boolean} - false (never NULL) without a session
+ * @see IsAdmin, IsReservedUser
+ * @since 1.2.50
+ */
+CREATE OR REPLACE FUNCTION CanPassReadOnly (
+  pUserId       uuid DEFAULT null
+) RETURNS       boolean
+AS $$
+DECLARE
+  uCaller       uuid;
+BEGIN
+  uCaller := current_userid();
+
+  IF uCaller IS NULL OR NOT IsAdmin(uCaller) THEN
+    RETURN false;
+  END IF;
+
+  IF coalesce((SELECT readonly FROM db.user WHERE id = uCaller AND type = 'U'), true) THEN
+    RETURN false;
+  END IF;
+
+  RETURN pUserId IS NULL OR NOT IsReservedUser(pUserId);
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- is_admin --------------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
@@ -4179,7 +4249,7 @@ $$ LANGUAGE plpgsql
  * @throws UserNotFound if user does not exist
  * @throws ACCESS_DENIED if caller lacks update permission
  * @throws ClearFieldError if pName or pEmail is '' and the account holds a value (ERR-400-054)
- * @throws ReadOnlyError if the account is read-only or belongs to an OAuth 2.0 client (not on a kernel connection)
+ * @throws ReadOnlyError if the account belongs to an OAuth 2.0 client, or is read-only and the caller does not pass it (CanPassReadOnly) (not on a kernel connection)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION UpdateUser (
@@ -4210,8 +4280,9 @@ BEGIN
     END IF;
 
     -- The account of an OAuth 2.0 client is changed through its audience only:
-    -- its username and password are the client_id and the secret.
-    IF r.readonly OR IsOAuth2ClientUser(pId) THEN
+    -- its username and password are the client_id and the secret. A read-only
+    -- account is changed by a platform administrator only (CanPassReadOnly).
+    IF (r.readonly AND NOT CanPassReadOnly(pId)) OR IsOAuth2ClientUser(pId) THEN
       PERFORM ReadOnlyError();
     END IF;
   END IF;
@@ -4572,7 +4643,7 @@ $$ LANGUAGE plpgsql
  * @param {text} pPassword - New password in plain text
  * @return {void}
  * @throws ACCESS_DENIED if caller lacks set password permission
- * @throws ReadOnlyError if the account is read-only, or belongs to an OAuth 2.0 client and already has a password (not on a kernel connection)
+ * @throws ReadOnlyError if the account is read-only and the caller does not pass it (CanPassReadOnly), or belongs to an OAuth 2.0 client and already has a password (not on a kernel connection)
  * @throws UserPasswordChange if user is not allowed to change own password
  * @since 1.0.0
  */
@@ -4599,7 +4670,8 @@ BEGIN
 
     -- The password of an OAuth 2.0 client account is the client secret: it is
     -- set once, when CreateUser makes the account, and is not changed after.
-    IF r.readonly OR (r.pswhash IS NOT NULL AND IsOAuth2ClientUser(pId)) THEN
+    -- A read-only account takes a password from a platform administrator only.
+    IF (r.readonly AND NOT CanPassReadOnly(pId)) OR (r.pswhash IS NOT NULL AND IsOAuth2ClientUser(pId)) THEN
       PERFORM ReadOnlyError();
     END IF;
   END IF;
