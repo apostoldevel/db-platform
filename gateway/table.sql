@@ -201,3 +201,55 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON gateway.node TO daemon, apibot;
 GRANT SELECT, INSERT ON gateway.log TO daemon, apibot;
 GRANT USAGE ON SEQUENCE gateway.log_id_seq TO daemon, apibot;
 GRANT SELECT ON gateway.node, gateway.log TO administrator;
+
+--------------------------------------------------------------------------------
+-- gateway.idempotency ---------------------------------------------------------
+--------------------------------------------------------------------------------
+
+CREATE TABLE gateway.idempotency (
+    userid      uuid NOT NULL,
+    scope       text NOT NULL,
+    key         text NOT NULL,
+    hash        text NOT NULL,
+    status      integer,
+    header      jsonb,
+    body        text,
+    created     timestamptz NOT NULL DEFAULT clock_timestamp(),
+    expires     timestamptz NOT NULL,
+    PRIMARY KEY (userid, scope, key)
+);
+
+COMMENT ON TABLE gateway.idempotency IS 'The answers of POST requests kept under their Idempotency-Key, shared by every instance of a /api/v2 module. A row is claimed (api.idempotency_begin) and completed (api.idempotency_complete) in the transaction of the action it guards: a rolled-back action takes its claim with it, a concurrent request with the same key waits on the unique index and then reads the committed answer. Written only through those two functions.';
+
+COMMENT ON COLUMN gateway.idempotency.userid  IS 'The caller (current_userid()) — a key is never shared between users.';
+COMMENT ON COLUMN gateway.idempotency.scope   IS 'What the key is scoped to — the module sends the request path.';
+COMMENT ON COLUMN gateway.idempotency.key     IS 'The Idempotency-Key header value.';
+COMMENT ON COLUMN gateway.idempotency.hash    IS 'Digest of the request body the key was first used with; another body under the same key is a conflict.';
+COMMENT ON COLUMN gateway.idempotency.status  IS 'HTTP status of the stored answer. NULL only inside the transaction that claimed the key: a commit with NULL is refused.';
+COMMENT ON COLUMN gateway.idempotency.header  IS 'Headers of the stored answer, as one object.';
+COMMENT ON COLUMN gateway.idempotency.body    IS 'Body of the stored answer.';
+COMMENT ON COLUMN gateway.idempotency.created IS 'When the key was claimed.';
+COMMENT ON COLUMN gateway.idempotency.expires IS 'After this moment the key is free again: the next claim replaces the row, and api.idempotency_begin removes expired rows.';
+
+CREATE INDEX idempotency_expires_idx ON gateway.idempotency (expires);
+
+CREATE OR REPLACE FUNCTION gateway.ft_idempotency_completed (
+) RETURNS       trigger
+AS $$
+BEGIN
+  -- run at commit, so the row is read as it ends the transaction, not as it was inserted
+  IF EXISTS (SELECT 1 FROM gateway.idempotency WHERE userid = NEW.userid AND scope = NEW.scope AND key = NEW.key AND status IS NULL) THEN
+    RAISE EXCEPTION 'Idempotency key claimed and not completed: call api.idempotency_complete before the commit';
+  END IF;
+
+  RETURN NULL;
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = gateway, pg_temp;
+
+CREATE CONSTRAINT TRIGGER t_idempotency_completed
+  AFTER INSERT OR UPDATE ON gateway.idempotency
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW WHEN (NEW.status IS NULL)
+  EXECUTE FUNCTION gateway.ft_idempotency_completed();

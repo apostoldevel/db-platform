@@ -22,8 +22,8 @@ tells every worker about a transition with `pg_notify('gateway', …)`, and carr
 
 | Schema | Usage |
 |--------|-------|
-| `gateway` | Own schema. 2 tables, 1 view, 1 trigger function. USAGE: `kernel`, `administrator`, `daemon`, `apibot` |
-| `api` | 3 wrapper functions, EXECUTE `apibot` |
+| `gateway` | Own schema. 5 tables, 1 view, 2 trigger functions. USAGE: `kernel`, `administrator`, `daemon`, `apibot` |
+| `api` | 3 wrapper functions, EXECUTE `apibot`; 2 idempotency functions, reached through `daemon.call` |
 
 ## Tables
 
@@ -33,6 +33,7 @@ tells every worker about a transition with `pg_notify('gateway', …)`, and carr
 | `gateway.log` | Journal of transitions, one row per INSERT / state UPDATE / DELETE on `gateway.node`, written by the trigger | `id bigserial PK`, `datetime`, `module`, `instance`, `state_from`, `state_to`, `worker`, `reason text` (from the session GUC `gateway.reason`), `node text` (P00000032: the row's `node` at the transition — the holder, like `worker`) |
 | `gateway.request` (1.2.31, UNLOGGED) | One `/api/v2` request opened by `daemon.begin` and not yet closed by `daemon.end`: the verified identity `daemon.call` restores the context from. Only `kernel` reads or writes it; a rolled-back transaction takes its row with it | `pid int`, `xid bigint` (PK together: `pg_backend_pid()`, `txid_current()`), `session`, `context jsonb`, `method`, `path`, `agent`, `host inet`, `request_id uuid`, `started`, `log bigint` (`db.api_log`) |
 | `gateway.function` (1.2.31) | Allow list of `daemon.call` — closed by default | `signature text PK` (`name(type, …)` without the schema), `name`, `level` CHECK session / administrator |
+| `gateway.idempotency` (1.2.52) | The answers of `/api/v2` POST requests under their `Idempotency-Key`, shared by every instance of a module. A row is claimed and completed in the transaction of the action it guards; written only by `api.idempotency_begin` / `api.idempotency_complete`; no grant to any role but `kernel`. A claim committed without an answer is refused by the constraint trigger `t_idempotency_completed` | `userid, scope, key` (PK; `userid` = `current_userid()`), `hash` (digest of the request body), `status`, `header jsonb`, `body`, `created`, `expires` (index) |
 
 Grants: `daemon`, `apibot` — `SELECT, INSERT, UPDATE, DELETE` on `node`, `SELECT, INSERT` on `log`,
 USAGE on `log_id_seq`; `administrator` — `SELECT` on both. Table-level, so they cover columns added later
@@ -51,6 +52,7 @@ USAGE on `log_id_seq`; `administrator` — `SELECT` on both. Table-level, so the
 | Function | Returns | Purpose |
 |----------|---------|---------|
 | `gateway.ft_node_notify()` | `trigger` | AFTER INSERT/UPDATE/DELETE on `gateway.node`: journals into `gateway.log` and `pg_notify('gateway', json)`. Skips an UPDATE that does not change `state` (heartbeat), so a fleet cannot turn the channel into a metronome. DELETE is journaled as → `offline`. Payload: `op, module, instance, state, state_from, address, prefixes, worker` and, since P00000032, `node, updated` — of the row after the statement (of the deleted row on DELETE); `node` is `null` from a binary that does not write it. Journals `node` the same way. `reason` is read from `current_setting('gateway.reason', true)` — the worker sets it with `set_config(…, true)` before the statement |
+| `gateway.ft_idempotency_completed()` | `trigger` | Deferred constraint trigger on `gateway.idempotency` (1.2.52): at commit, refuses a claim of the key that has no answer (`status IS NULL`) — an action that forgot `api.idempotency_complete` does not commit a half-claimed key |
 
 ### Route guards and the allow list of `daemon.call` (1.2.31, `routine.sql`)
 
@@ -79,6 +81,8 @@ The entry points are `daemon.begin` / `daemon.call` / `daemon.end` (see `daemon/
 | `api.authorize_local(pSession, pAgent, pHost)` | `record (authorized, userid, message)` | `Authorize` for a pooled connection: after authorising, moves every `current.*` context GUC from the session level to the transaction level, so after COMMIT/ROLLBACK the backend carries no identity. Same shape as `api.authorize`. Until `SessionIn` carries a `pLocal` parameter this is the guarantee |
 | `api.log_request(pMethod, pPath, pPayload, pStatus, pRuntime, pRequestId, pError)` | `bigint` | One `/api/v2` request into `db.api_log` the way `api.run` journals `/api/v1`: `AddApiLog` (a configuration may override it with its redaction list) + `runtime`; method, status, `X-Request-Id` and — since 1.2.24 (P00000024) — the catalogue code of a refusal (`pError`) travel in `json` under `_request` — `db.api_log` has no columns for them. Needs no session: a refusal is written after `ROLLBACK TO SAVEPOINT` or in a fresh transaction |
 | `api.parse_message(pMessage)` | `record (code, message, error)` | `ParseMessage` reached through `api.*` — `apibot` has no USAGE on schema `kernel`, a direct grant would be dead. Feeds problem+json |
+| `api.idempotency_begin(pScope, pKey, pHash, pTtl, pWait)` | `record (state, status, header, body)` | `/api/v2` (registered for `daemon.call`, level session, 1.2.52): claims the Idempotency-Key of the caller in the transaction of the action. `state`: `new` — run the action and call `api.idempotency_complete`; `replay` — the stored `status`/`header`/`body`, do not run it; `mismatch` — the key was used with another `pHash`; `busy` — an open claim held longer than `pWait` ms (default 5000), or by this very transaction. A concurrent claim waits on the unique index. `pTtl` seconds (default 86400). Expired rows are replaced and a few are removed per call. A committed answer is read without a row lock. Bounds: `pWait` 60 s, `pTtl` 30 days, scope / key / hash 1024 / 255 / 128 characters. Needs READ COMMITTED: under REPEATABLE READ a claim committed after the snapshot fails with SQLSTATE 40001. A route whose function ends the session (`pEndsSession`) cannot complete after the action — do not guard it with a key |
+| `api.idempotency_complete(pScope, pKey, pStatus, pHeader, pBody)` | `void` | Stores the answer under the key claimed in this transaction (registered for `daemon.call`, level session, 1.2.52). Refused for a key not claimed in this transaction, one already completed, or a status outside 100…599 |
 
 ## Files
 
@@ -105,6 +109,7 @@ row of `InitGatewayRoutes`/`InitGatewayFunctions` reaches an existing base only 
 | `patch/v1.2/P00000031.sql` | The registration moves from update to install — loads `routine.sql` and calls `InitGateway()` once, so a base installed earlier gets the new `/api/v2` prefixes and allow-list functions. Re-runnable (the registrars are upserts) |
 | `patch/v1.2/P00000032.sql` | `node text` in `gateway.node` and `gateway.log` (`ADD COLUMN IF NOT EXISTS`, under `lock_timeout`), comments, and `ft_node_notify` — a snapshot of the body in `table.sql` (journal `node`; payload `node`, `updated`). `worker` keeps its type. Re-runnable |
 | `patch/v1.2/P00000043.sql` | `/api/v2/locales` takes `GuardRead` (was `GuardAdministrator`) and `api.list_locale` the level `session` — only where the route and the level still hold the earlier platform declaration; restates the comment of `gateway.function`. One `DO` block, re-runnable |
+| `patch/v1.2/P00000052.sql` | 1.2.52: `gateway.idempotency` with its index and constraint trigger (`IF NOT EXISTS`, repeatable), loads `api.sql` for `api.idempotency_begin` / `api.idempotency_complete` and registers both for `daemon.call` at level session. No change to existing objects |
 
 ## Traps
 

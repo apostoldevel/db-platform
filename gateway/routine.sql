@@ -792,6 +792,8 @@ BEGIN
       ('group_member(uuid)', 'administrator'),
       ('group_member_add(uuid,uuid)', 'administrator'),
       ('group_member_delete(uuid,uuid)', 'administrator'),
+      ('idempotency_begin(text,text,text,integer,integer)', 'session'),
+      ('idempotency_complete(text,text,integer,jsonb,text)', 'session'),
       ('interface_member(uuid)', 'administrator'),
       ('interface_member_add(uuid,uuid)', 'administrator'),
       ('interface_member_delete(uuid,uuid)', 'administrator'),
