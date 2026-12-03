@@ -212,6 +212,50 @@ $$ LANGUAGE plpgsql STABLE
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- GatewayIdempotencyOwner -----------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Whose key space an Idempotency-Key lives in (gateway.idempotency.userid).
+ *        An ordinary account owns its keys: a retry after a new sign-in finds
+ *        the answer. A shared account (db.user.readonly — guest, the service
+ *        accounts of the OAuth 2.0 clients) is one user for many unrelated
+ *        callers, so its keys are kept per session: the owner is a name derived
+ *        from the user and the session code, which no real user id equals in
+ *        practice, and another caller of the same account never reads the
+ *        answer of this one.
+ * @return {uuid} - the owner; NULL when there is no session user
+ * @since 1.2.53
+ */
+CREATE OR REPLACE FUNCTION GatewayIdempotencyOwner (
+) RETURNS       uuid
+AS $$
+DECLARE
+  uUser         uuid;
+  vSession      text;
+BEGIN
+  uUser := current_userid();
+
+  IF uUser IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  IF coalesce((SELECT u.readonly FROM db.user u WHERE u.id = uUser), false) THEN
+    vSession := current_session();
+
+    IF vSession IS NULL THEN
+      RETURN NULL;
+    END IF;
+
+    RETURN md5(uUser::text || ':' || vSession)::uuid;
+  END IF;
+
+  RETURN uUser;
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- InitGatewayRoutes -----------------------------------------------------------
 --------------------------------------------------------------------------------
 /**

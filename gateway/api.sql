@@ -188,6 +188,10 @@ GRANT EXECUTE ON FUNCTION api.parse_message(text) TO apibot;
  *        pWait is bounded to 60 s, pTtl to 30 days; scope, key and hash to
  *        1024, 255 and 128 characters.
  *
+ *        The keys of an ordinary account are the account's; those of a shared
+ *        account (db.user.readonly: guest, OAuth 2.0 client accounts) are kept
+ *        per session — see GatewayIdempotencyOwner.
+ *
  *        Under REPEATABLE READ a request that meets a claim committed after its
  *        snapshot fails with SQLSTATE 40001 instead of reading the answer: run
  *        the transaction at READ COMMITTED.
@@ -214,7 +218,7 @@ CREATE OR REPLACE FUNCTION api.idempotency_begin (
 )
 AS $$
 DECLARE
-  uUser         uuid;
+  uOwner        uuid;
   r             gateway.idempotency%rowtype;
   vTimeout      text;
   dNow          timestamptz;
@@ -222,9 +226,9 @@ DECLARE
   bFound        boolean := false;
   nTry          integer := 0;
 BEGIN
-  uUser := current_userid();
+  uOwner := GatewayIdempotencyOwner();
 
-  IF uUser IS NULL THEN
+  IF uOwner IS NULL THEN
     RAISE EXCEPTION 'api.idempotency_begin: no session';
   END IF;
 
@@ -248,7 +252,7 @@ BEGIN
   -- a committed live answer is read without a row lock: only completed rows are visible here
   -- (a commit with status NULL is refused), so this is a replay or a mismatch
   SELECT * INTO r FROM gateway.idempotency i
-   WHERE i.userid = uUser AND i.scope = pScope AND i.key = pKey AND i.expires > dNow AND i.status IS NOT NULL;
+   WHERE i.userid = uOwner AND i.scope = pScope AND i.key = pKey AND i.expires > dNow AND i.status IS NOT NULL;
 
   IF FOUND THEN
     IF r.hash <> pHash THEN
@@ -273,7 +277,7 @@ BEGIN
 
     BEGIN
       INSERT INTO gateway.idempotency AS i (userid, scope, key, hash, expires)
-      VALUES (uUser, pScope, pKey, pHash, dNow + make_interval(secs => least(greatest(coalesce(pTtl, 86400), 1), 2592000)))
+      VALUES (uOwner, pScope, pKey, pHash, dNow + make_interval(secs => least(greatest(coalesce(pTtl, 86400), 1), 2592000)))
       ON CONFLICT (userid, scope, key) DO UPDATE
          SET hash = EXCLUDED.hash, status = NULL, header = NULL, body = NULL, created = EXCLUDED.created, expires = EXCLUDED.expires
        WHERE i.expires <= clock_timestamp()
@@ -289,7 +293,7 @@ BEGIN
       EXIT;
     END IF;
 
-    SELECT * INTO r FROM gateway.idempotency i WHERE i.userid = uUser AND i.scope = pScope AND i.key = pKey;
+    SELECT * INTO r FROM gateway.idempotency i WHERE i.userid = uOwner AND i.scope = pScope AND i.key = pKey;
     bFound := FOUND;
 
     -- the row was removed between the conflict and the read: claim again
@@ -319,13 +323,17 @@ $$ LANGUAGE plpgsql
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;
 
+-- reached only through daemon.call (owned by kernel): no other role calls it directly
+REVOKE ALL ON FUNCTION api.idempotency_begin(text, text, text, integer, integer) FROM PUBLIC;
+
 --------------------------------------------------------------------------------
 -- api.idempotency_complete ----------------------------------------------------
 --------------------------------------------------------------------------------
 /**
  * @brief Stores the answer under the key claimed by api.idempotency_begin in
  *        this transaction. Open to daemon.call. Refuses a key the caller has
- *        not claimed, or has already completed, in this transaction.
+ *        not claimed, or has already completed, in this transaction, and an
+ *        answer larger than 16 KiB of header or 1 MiB of body.
  * @param {text} pScope - as given to api.idempotency_begin
  * @param {text} pKey - as given to api.idempotency_begin
  * @param {integer} pStatus - HTTP status of the answer
@@ -347,9 +355,13 @@ BEGIN
     RAISE EXCEPTION 'api.idempotency_complete: status must be an HTTP status';
   END IF;
 
+  IF octet_length(pHeader::text) > 16384 OR octet_length(pBody) > 1048576 THEN
+    RAISE EXCEPTION 'api.idempotency_complete: the answer is too large to keep (header 16 KiB, body 1 MiB)';
+  END IF;
+
   UPDATE gateway.idempotency i
      SET status = pStatus, header = pHeader, body = pBody
-   WHERE i.userid = current_userid() AND i.scope = pScope AND i.key = pKey AND i.status IS NULL;
+   WHERE i.userid = GatewayIdempotencyOwner() AND i.scope = pScope AND i.key = pKey AND i.status IS NULL;
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'api.idempotency_complete: the key is not claimed in this transaction';
@@ -358,3 +370,6 @@ END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;
+
+-- reached only through daemon.call (owned by kernel): no other role calls it directly
+REVOKE ALL ON FUNCTION api.idempotency_complete(text, text, integer, jsonb, text) FROM PUBLIC;

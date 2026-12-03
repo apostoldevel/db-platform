@@ -221,7 +221,7 @@ CREATE TABLE gateway.idempotency (
 
 COMMENT ON TABLE gateway.idempotency IS 'The answers of POST requests kept under their Idempotency-Key, shared by every instance of a /api/v2 module. A row is claimed (api.idempotency_begin) and completed (api.idempotency_complete) in the transaction of the action it guards: a rolled-back action takes its claim with it, a concurrent request with the same key waits on the unique index and then reads the committed answer. Written only through those two functions.';
 
-COMMENT ON COLUMN gateway.idempotency.userid  IS 'The caller (current_userid()) — a key is never shared between users.';
+COMMENT ON COLUMN gateway.idempotency.userid  IS 'The owner of the key (GatewayIdempotencyOwner): the caller, or for a shared account (db.user.readonly) a name derived from the caller and its session — a key is never shared between users, nor between the sessions of a shared account.';
 COMMENT ON COLUMN gateway.idempotency.scope   IS 'What the key is scoped to — the module sends the request path.';
 COMMENT ON COLUMN gateway.idempotency.key     IS 'The Idempotency-Key header value.';
 COMMENT ON COLUMN gateway.idempotency.hash    IS 'Digest of the request body the key was first used with; another body under the same key is a conflict.';
