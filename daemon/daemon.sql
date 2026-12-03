@@ -1524,7 +1524,12 @@ BEGIN
     -- 56 random bits: the bias of the modulo stays below 10^-7 for 9 digits.
     vOtp := lpad(((('x' || encode(gen_random_bytes(7), 'hex'))::bit(56)::bigint) % (10::bigint ^ nLength)::bigint)::text, nLength, '0');
 
-    IF vLocale = 'ru' THEN
+    -- A number without a profile has no locale of its own: the language of the
+    -- project (CONFIG\System\LocaleCode; English when the key is not set) is
+    -- used. Not locale_code(): it reads the locale of the connection's current
+    -- session, and a pooled connection may still hold the session of an earlier,
+    -- unrelated request.
+    IF coalesce(vLocale, NULLIF(lower(RegGetValueString('CURRENT_CONFIG', 'CONFIG\System', 'LocaleCode')), ''), 'en') = 'ru' THEN
       vMessage := format('Код для входа: %s.', vOtp);
     ELSE
       vMessage := format('Sign-in code: %s.', vOtp);
