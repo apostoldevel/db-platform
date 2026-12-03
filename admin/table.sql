@@ -706,9 +706,13 @@ CREATE TABLE db.recovery_ticket (
     attempts        int NOT NULL DEFAULT 0,
     validFromDate   timestamptz NOT NULL,
     validToDate     timestamptz NOT NULL,
-    -- Last, where patch P00000034 appends it: a fresh install and a migrated database get one column order.
-    type            char NOT NULL DEFAULT 'R' CHECK (type IN ('R', 'V'))
+    type            char NOT NULL DEFAULT 'R' CHECK (type IN ('R', 'V')),
+    code_expires    timestamptz,
+    issued_expires  timestamptz
 );
+
+COMMENT ON COLUMN db.recovery_ticket.issued_expires IS 'Deadline at phone registration ticket issue. An earlier closing time releases the resend interval.';
+COMMENT ON COLUMN db.recovery_ticket.code_expires IS 'Original code deadline, recorded on the first successful registration check.';
 
 COMMENT ON TABLE db.recovery_ticket IS 'Time-limited ticket for password recovery or registration verification.';
 
@@ -892,8 +896,11 @@ CREATE TABLE db.auth_challenge (
     spent           timestamptz,
     verified        timestamptz,
     registration_phone bytea,
-    registration_scope uuid
+    registration_scope uuid,
+    code_expires    timestamptz
 );
+
+COMMENT ON COLUMN db.auth_challenge.code_expires IS 'Original code deadline, recorded on the first successful registration check.';
 
 COMMENT ON TABLE db.auth_challenge IS 'One row per SMS authorization challenge. Rows count requests per phone number and address, and codes queued for registration.';
 
@@ -908,7 +915,7 @@ COMMENT ON COLUMN db.auth_challenge.scopes IS 'Requested scope codes the authori
 COMMENT ON COLUMN db.auth_challenge.host IS 'Client IP address of the code request.';
 COMMENT ON COLUMN db.auth_challenge.attempts IS 'Wrong codes entered so far.';
 COMMENT ON COLUMN db.auth_challenge.created IS 'When the code was requested.';
-COMMENT ON COLUMN db.auth_challenge.expires IS 'When the code and the auth_session stop being accepted.';
+COMMENT ON COLUMN db.auth_challenge.expires IS 'When the auth_session stops being accepted.';
 COMMENT ON COLUMN db.auth_challenge.spent IS 'When the challenge was consumed.';
 COMMENT ON COLUMN db.auth_challenge.verified IS 'When the one-time code for registration was verified.';
 COMMENT ON COLUMN db.auth_challenge.registration_phone IS 'Normalized registration phone encrypted with the auth_session. Cleared when the challenge is consumed.';

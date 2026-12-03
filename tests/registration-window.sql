@@ -1,0 +1,142 @@
+-- Run as kernel on a disposable, initialized database with a web or native client.
+\set ON_ERROR_STOP on
+BEGIN;
+SET LOCAL plpgsql.check_asserts = on;
+
+CREATE OR REPLACE FUNCTION kernel.ChallengeRegistrationDocuments() RETURNS json
+LANGUAGE sql AS $$ SELECT '[{"code":"terms","required":true}]'::json $$;
+
+-- The incomplete-consent case only reads the documents.
+CREATE OR REPLACE FUNCTION kernel.ChallengeRegistration(
+  pPhone text, pName jsonb, pEmail text, pConsents text[], pHost inet, pAgent text
+) RETURNS uuid LANGUAGE sql AS $$ SELECT null::uuid $$;
+
+DO $$
+DECLARE
+  client text;
+  audience_id integer;
+  session_key text := gen_random_uuid()::text;
+  session_hash_value text := encode(digest(session_key, 'sha256'), 'hex');
+  otp_request jsonb := jsonb_build_object('auth_session', session_key, 'otp', '123456');
+  issued_deadline timestamptz := clock_timestamp() + interval '10 seconds';
+  saved_deadline timestamptz;
+  challenge_id bigint;
+  answer jsonb;
+BEGIN
+  SELECT a.code, a.id INTO STRICT client, audience_id
+    FROM oauth2.audience a JOIN oauth2.application p ON a.application = p.id
+   WHERE p.type IN ('N', 'W') AND a.id = GetInternalAudience(a.code) LIMIT 1;
+  UPDATE oauth2.audience SET authorization_challenge = true, challenge_registration = true WHERE id = audience_id;
+  PERFORM RegSetValueString('CURRENT_CONFIG', 'CONFIG\OAuth2\Challenge', 'RegistrationWindow', '12 minutes', null);
+
+  INSERT INTO db.auth_challenge(session_hash, audience, phone_hash, code_hash, code_challenge, scopes,
+                                created, expires, registration_phone, registration_scope)
+  VALUES (session_hash_value, audience_id, 'test', encode(hmac('123456:' || session_hash_value, GetSecretKey(), 'sha256'), 'hex'),
+          repeat('a', 43), ARRAY[current_database()::text], issued_deadline - interval '5 minutes',
+          issued_deadline, pgp_sym_encrypt('70000000000', session_key), gen_random_uuid())
+  RETURNING id INTO challenge_id;
+
+  answer := daemon.authorization_challenge(client, otp_request || '{"otp":"000000"}', 'window test', '127.0.0.1');
+  ASSERT answer#>>'{body,error}' = 'insufficient_authorization';
+  ASSERT (SELECT expires = issued_deadline AND verified IS NULL FROM db.auth_challenge WHERE id = challenge_id);
+
+  answer := daemon.authorization_challenge(client, otp_request, 'window test', '127.0.0.1');
+  ASSERT answer#>>'{body,registration_required}' = 'true', 'Expected registration documents';
+  ASSERT (answer#>>'{body,expires_in}')::int BETWEEN 719 AND 720, 'Expected configured registration window';
+  SELECT expires INTO STRICT saved_deadline FROM db.auth_challenge WHERE id = challenge_id;
+  ASSERT saved_deadline <= issued_deadline + interval '12 minutes';
+  ASSERT (SELECT code_expires = issued_deadline FROM db.auth_challenge WHERE id = challenge_id);
+
+  answer := daemon.authorization_challenge(client, otp_request, 'window test', '127.0.0.1');
+  ASSERT answer#>>'{body,registration_required}' = 'true';
+  ASSERT (SELECT expires = saved_deadline FROM db.auth_challenge WHERE id = challenge_id);
+
+  UPDATE db.auth_challenge SET code_expires = clock_timestamp() - interval '1 second' WHERE id = challenge_id;
+  answer := daemon.authorization_challenge(client, otp_request, 'window test', '127.0.0.1');
+  ASSERT answer#>>'{body,error}' = 'invalid_session', 'Expected the original OTP deadline';
+  answer := daemon.authorization_challenge(client, jsonb_build_object('auth_session', session_key, 'registration',
+             '{"name":{"first":"A","last":"B"},"consents":[]}'::jsonb), 'window test', '127.0.0.1');
+  ASSERT answer#>>'{body,registration_required}' = 'true', 'Expected the registration session to remain open';
+END;
+$$;
+
+DO $$
+DECLARE
+  ticket_id uuid;
+  owner_id uuid := GetUser('admin');
+  key_path constant text := 'CONFIG\CurrentProject\Ticket';
+  result_ok boolean;
+  value text;
+BEGIN
+  FOREACH value IN ARRAY ARRAY['', 'invalid', '0', '-5 minutes'] LOOP
+    PERFORM RegSetValueString('CURRENT_CONFIG', key_path, 'RegistrationWindow', value, null);
+    ASSERT RegGetPositiveInterval(key_path, 'RegistrationWindow', interval '30 minutes') = interval '30 minutes';
+  END LOOP;
+  PERFORM RegSetValueString('CURRENT_CONFIG', key_path, 'RegistrationWindow', '15 minutes', null);
+  PERFORM RegSetValueInteger('CURRENT_CONFIG', key_path, 'Attempts', 2, null);
+  ticket_id := NewRecoveryTicket(owner_id, '456789', 'registration test', Now(), Now() + interval '2 minutes');
+  UPDATE db.recovery_ticket SET type = 'V' WHERE ticket = ticket_id;
+  SELECT result INTO result_ok FROM api.check_registration_code(ticket_id, '111111');
+  ASSERT result_ok IS FALSE;
+  ASSERT (SELECT attempts = 1 AND code_expires IS NULL FROM db.recovery_ticket WHERE ticket = ticket_id);
+  SELECT result INTO result_ok FROM api.check_registration_code(ticket_id, '456789');
+  ASSERT result_ok IS TRUE;
+  ASSERT (SELECT validToDate = Now() + interval '15 minutes' AND code_expires = Now() + interval '2 minutes'
+            FROM db.recovery_ticket WHERE ticket = ticket_id);
+  PERFORM RegSetValueString('CURRENT_CONFIG', key_path, 'RegistrationWindow', '1 hour', null);
+  SELECT result INTO result_ok FROM api.check_registration_code(ticket_id, '456789');
+  ASSERT result_ok IS TRUE;
+  ASSERT (SELECT validToDate = Now() + interval '15 minutes' FROM db.recovery_ticket WHERE ticket = ticket_id);
+  UPDATE db.recovery_ticket SET code_expires = Now() - interval '1 second' WHERE ticket = ticket_id;
+  SELECT result INTO result_ok FROM api.check_registration_code(ticket_id, '456789');
+  ASSERT result_ok IS FALSE;
+  ASSERT CheckRecoveryTicket(ticket_id, '456789', 'V') = owner_id, 'Ticket remains available for signup';
+  UPDATE db.recovery_ticket SET attempts = 2 WHERE ticket = ticket_id;
+  ASSERT CheckRecoveryTicket(ticket_id, '456789', 'V') IS NULL;
+END;
+$$;
+DO $$
+DECLARE
+  key_path constant text := 'CONFIG\CurrentProject\Ticket';
+  phone constant text := '70000000178';
+  system_client text := oauth2_system_client_id();
+  client_secret text;
+  session_code text;
+  ticket_id uuid;
+  next_id uuid;
+BEGIN
+  SELECT secret INTO STRICT client_secret FROM oauth2.audience WHERE code = system_client;
+  session_code := SignIn(CreateSystemOAuth2(), system_client, client_secret, 'registration test', '127.0.0.1');
+  ASSERT session_code IS NOT NULL;
+  PERFORM RegSetValueString('CURRENT_CONFIG', key_path, 'EmailLifetime', '8 minutes', null);
+  ticket_id := api.registration_code_by_email('registration-window@example.test');
+  ASSERT (SELECT validToDate - validFromDate = interval '8 minutes' FROM db.recovery_ticket WHERE ticket = ticket_id),
+         'Expected configured email lifetime';
+
+  PERFORM RegSetValueString('CURRENT_CONFIG', key_path, 'PhoneLifetime', '30 seconds', null);
+  PERFORM RegSetValueString('CURRENT_CONFIG', key_path, 'PhoneResendInterval', '1 minute', null);
+  ticket_id := api.registration_code_by_phone(phone);
+  ASSERT (SELECT issued_expires = validToDate AND validToDate - validFromDate = interval '30 seconds'
+            FROM db.recovery_ticket WHERE ticket = ticket_id), 'Expected configured phone lifetime';
+  UPDATE db.recovery_ticket SET validFromDate = Now() - interval '40 seconds',
+         validToDate = Now() - interval '10 seconds', issued_expires = Now() - interval '10 seconds' WHERE ticket = ticket_id;
+  next_id := api.registration_code_by_phone(phone);
+  ASSERT NOT EXISTS (SELECT FROM db.recovery_ticket WHERE ticket = next_id), 'Resend interval still active';
+  UPDATE db.recovery_ticket SET validFromDate = Now() - interval '70 seconds' WHERE ticket = ticket_id;
+  next_id := api.registration_code_by_phone(phone);
+  ASSERT EXISTS (SELECT FROM db.recovery_ticket WHERE ticket = next_id), 'Resend interval elapsed';
+  UPDATE db.recovery_ticket SET validFromDate = Now() - interval '1 seconds', validToDate = Now() WHERE ticket = next_id;
+  next_id := api.registration_code_by_phone(phone);
+  ASSERT EXISTS (SELECT FROM db.recovery_ticket WHERE ticket = next_id), 'Early closure releases resend';
+  UPDATE db.recovery_ticket SET validFromDate = Now() - interval '2 seconds', validToDate = Now() WHERE ticket = next_id;
+  PERFORM RegSetValueInteger('CURRENT_CONFIG', key_path, 'PhoneRequestLimit', 1, null);
+  INSERT INTO db.api_log(path, session, json) VALUES ('/user/registration/code', session_code, jsonb_build_object('phone', phone));
+  next_id := api.registration_code_by_phone(phone);
+  ASSERT EXISTS (SELECT FROM db.recovery_ticket WHERE ticket = next_id), 'Threshold allows the boundary count';
+  UPDATE db.recovery_ticket SET validFromDate = Now() - interval '3 seconds', validToDate = Now() WHERE ticket = next_id;
+  INSERT INTO db.api_log(path, session, json) VALUES ('/user/registration/code', session_code, jsonb_build_object('phone', phone));
+  next_id := api.registration_code_by_phone(phone);
+  ASSERT NOT EXISTS (SELECT FROM db.recovery_ticket WHERE ticket = next_id), 'Threshold rejects the next request';
+END;
+$$;
+ROLLBACK;

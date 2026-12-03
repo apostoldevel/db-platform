@@ -369,6 +369,7 @@ DECLARE
   uUserId           uuid;
   passed            boolean;
   utilized          boolean;
+  nAttempts         integer := coalesce(nullif(greatest(RegGetValueInteger('CURRENT_CONFIG', 'CONFIG\CurrentProject\Ticket', 'Attempts', null), 0), 0), 5);
   messages          text[];
 BEGIN
   -- No type means a verification ticket: a password recovery ticket answers
@@ -395,7 +396,8 @@ BEGIN
      AND type = pType
      AND validFromDate <= Now()
      AND validtoDate > Now()
-     AND attempts < 5;
+     AND attempts < nAttempts
+     FOR UPDATE;
 
   IF FOUND THEN
     IF utilized THEN
@@ -411,7 +413,7 @@ BEGIN
     END IF;
   ELSE
     -- Check if ticket exists but exceeded attempts
-    PERFORM FROM db.recovery_ticket WHERE ticket = pTicket AND type = pType AND attempts >= 5;
+    PERFORM FROM db.recovery_ticket WHERE ticket = pTicket AND type = pType AND attempts >= nAttempts;
     IF FOUND THEN
       PERFORM SetErrorMessage(messages[5]);
     ELSE

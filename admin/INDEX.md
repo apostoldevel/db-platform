@@ -275,3 +275,9 @@ Dispatcher: `rest.admin(pPath text, pPayload jsonb)`. Requires `administrator` r
 | `init.sql` | yes | no | Seed area types, scope, areas, interfaces, groups, system users |
 | `create.psql` | - | - | Includes all 8 files |
 | `update.psql` | - | - | Includes view, routine, api, profile, rest |
+
+Registration ticket settings under `CONFIG\CurrentProject\Ticket` include the interval strings
+`EmailLifetime` (30 minutes), `PhoneLifetime` (5 minutes), `PhoneResendInterval` (1 minute from issue),
+and `RegistrationWindow` (no extension by default). The integer settings `Attempts` (5) and
+`PhoneRequestLimit` (3) control code checks and the per-session request threshold respectively.
+The first successful registration check can extend the ticket for signup while preserving the original code-check deadline.

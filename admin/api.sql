@@ -850,7 +850,7 @@ BEGIN
         FROM db.recovery_ticket
        WHERE initiator = vInitiator
          AND validFromDate <= Now()
-         AND validtoDate - interval '4 min' > Now();
+         AND coalesce(code_expires, validToDate) - interval '4 min' > Now();
       
       IF NOT FOUND THEN
         IF IsUserRole(GetGroup('system'), session_userid()) THEN
@@ -1026,7 +1026,8 @@ BEGIN
     FROM db.recovery_ticket
    WHERE initiator = vInitiator
      AND validFromDate <= Now()
-     AND validtoDate - interval '4 min' > Now();
+     AND validFromDate + RegGetPositiveInterval('CONFIG\CurrentProject\Ticket', 'PhoneResendInterval', interval '1 minute') > Now()
+     AND (validToDate >= issued_expires OR validToDate > Now());
 
   IF NOT FOUND THEN
 
@@ -1048,7 +1049,7 @@ BEGIN
        AND session = current_session()
        AND json->>'phone' = pPhone;
 
-    IF nCount > 3 THEN
+    IF nCount > coalesce(nullif(greatest(RegGetValueInteger('CURRENT_CONFIG', 'CONFIG\CurrentProject\Ticket', 'PhoneRequestLimit', null), 0), 0), 3) THEN
       PERFORM WriteToEventLog('W', 6002, 'admin', 'phone_abuse', format('Registration limit exceeded for phone "%s" from the same session. Session "%s" closed.', pPhone, current_session()));
       PERFORM SessionOut(current_session(), false);
       RETURN gen_random_uuid();
@@ -1066,7 +1067,7 @@ BEGIN
     END IF;
 
     -- A registration code, not a password reset: see api.registration_code_by_email.
-    UPDATE db.recovery_ticket SET type = 'V' WHERE ticket = uTicket;
+    UPDATE db.recovery_ticket SET type = 'V', issued_expires = validToDate WHERE ticket = uTicket;
   END IF;
 
   RETURN coalesce(uTicket, gen_random_uuid());
@@ -1122,11 +1123,20 @@ AS $$
 DECLARE
   uUserId           uuid;
 BEGIN
+  SELECT ticket INTO pTicket
+    FROM db.recovery_ticket
+   WHERE ticket = pTicket AND type = 'V'
+     AND (code_expires IS NULL OR code_expires > Now())
+     FOR UPDATE;
   uUserId := CheckRecoveryTicket(pTicket, vCode, 'V');
 
   result := uUserId IS NOT NULL;
 
   IF result THEN
+    UPDATE db.recovery_ticket
+       SET code_expires = validToDate,
+           validToDate = greatest(validToDate, Now() + RegGetPositiveInterval('CONFIG\CurrentProject\Ticket', 'RegistrationWindow', interval '0'))
+     WHERE ticket = pTicket AND code_expires IS NULL;
     PERFORM AddVerificationCode(uUserId, 'P', vCode);
   END IF;
 

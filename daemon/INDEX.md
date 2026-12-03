@@ -111,3 +111,7 @@ One request is one transaction: `begin` → `call` × n → `end`. The verified 
 | `daemon.sql` | yes | yes | All ~15 daemon functions |
 | `create.psql` | - | - | Includes daemon.sql |
 | `update.psql` | - | - | Includes daemon.sql |
+
+For SMS registration the first successful code check opens the `CONFIG\OAuth2\Challenge` interval setting
+`RegistrationWindow` (30 minutes by default). The response reports the remaining session lifetime.
+Repeating the code check within the original code lifetime returns the same deadline.

@@ -924,7 +924,7 @@ BEGIN
   PERFORM WriteToEventLog('M', 5003, 'notification.sms', 'send', format('SMS submitted for delivery: %s', uMessageId), uMessageId);
 
   IF uMessageId IS NOT NULL THEN
-    uTicket := NewRecoveryTicket(current_userid(), vCode, encode(digest(pPhone, 'sha1'), 'hex'), Now(), Now() + INTERVAL '5 min');
+    uTicket := NewRecoveryTicket(current_userid(), vCode, encode(digest(pPhone, 'sha1'), 'hex'), Now(), Now() + RegGetPositiveInterval('CONFIG\CurrentProject\Ticket', 'PhoneLifetime', interval '5 minutes'));
   END IF;
 
   RETURN uTicket;
@@ -990,7 +990,7 @@ BEGIN
 
   vSecurityAnswer := random_between(100000, 999999)::text;
 
-  uTicket := NewRecoveryTicket(current_userid(), vSecurityAnswer, encode(digest(pEmail, 'sha1'), 'hex'), Now(), Now() + INTERVAL '30 min');
+  uTicket := NewRecoveryTicket(current_userid(), vSecurityAnswer, encode(digest(pEmail, 'sha1'), 'hex'), Now(), Now() + RegGetPositiveInterval('CONFIG\CurrentProject\Ticket', 'EmailLifetime', interval '30 minutes'));
 
   vText := GetVerificationEmailText(pEmail, pEmail, vSecurityAnswer, vProject, vHost, vSupport);
   vHTML := GetVerificationEmailHTML(pEmail, pEmail, vSecurityAnswer, vProject, vHost, vSupport);

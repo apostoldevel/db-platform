@@ -1082,6 +1082,7 @@ DECLARE
   nRegisterPerHour  integer;
   nAttempts         integer;
   nLifetime         integer;
+  iRegistrationWindow interval;
   nLength           integer;
 
   nAudience         integer;
@@ -1207,6 +1208,7 @@ BEGIN
     SELECT * INTO r FROM db.auth_challenge WHERE session_hash = vSessionHash FOR UPDATE;
 
     IF NOT FOUND OR r.audience <> nAudience OR r.spent IS NOT NULL OR r.expires <= clock_timestamp() OR r.attempts >= nAttempts
+       OR (NOT bComplete AND r.code_expires <= clock_timestamp())
        OR (bComplete AND (vPhoneHash IS NULL OR r.verified IS NULL OR r.registration_phone IS NULL OR r.registration_scope IS NULL))
        OR (r.registration_scope IS NOT NULL AND NOT bRegistration) THEN
       RETURN json_build_object('code', 400, 'body', json_build_object('error', 'invalid_session', 'error_description', 'The auth_session is not valid.'));
@@ -1305,7 +1307,13 @@ BEGIN
          WHERE NOT EXISTS (SELECT FROM jsonb_array_elements(jDocuments) AS d WHERE d->>'code' = c)
       ) THEN
         IF NOT bComplete AND r.verified IS NULL THEN
-          UPDATE db.auth_challenge SET verified = clock_timestamp() WHERE id = r.id;
+          iRegistrationWindow := RegGetPositiveInterval(cKey, 'RegistrationWindow', interval '30 minutes');
+          tsRequest := clock_timestamp();
+          UPDATE db.auth_challenge
+             SET verified = tsRequest, code_expires = expires,
+                 expires = greatest(expires, least(tsRequest, expires) + iRegistrationWindow)
+           WHERE id = r.id
+           RETURNING expires INTO r.expires;
         END IF;
 
         PERFORM SignOut(vSystemSession);

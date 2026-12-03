@@ -1251,6 +1251,32 @@ $$ LANGUAGE plpgsql STABLE
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- RegGetPositiveInterval ------------------------------------------------------
+--------------------------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION RegGetPositiveInterval (
+  pSubKey       text,
+  pValueName    text,
+  pDefault      interval
+) RETURNS       interval
+AS $$
+DECLARE
+  iValue        interval;
+BEGIN
+  iValue := RegGetValueString('CURRENT_CONFIG', pSubKey, pValueName, null)::interval;
+  IF iValue > interval '0' AND isfinite(iValue) THEN
+    RETURN iValue;
+  END IF;
+  RETURN pDefault;
+EXCEPTION
+  WHEN invalid_datetime_format OR interval_field_overflow OR datetime_field_overflow THEN
+    RETURN pDefault;
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- RegGetValueBoolean ----------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
