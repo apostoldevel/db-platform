@@ -60,6 +60,10 @@ BEGIN
 END;
 $$;
 
+-- Supply the optional invitation relation in this disposable transaction.
+ALTER TABLE IF EXISTS db.tenant_invite RENAME TO registration_window_saved_invites;
+CREATE TABLE db.tenant_invite (ticket uuid PRIMARY KEY);
+
 DO $$
 DECLARE
   ticket_id uuid;
@@ -93,6 +97,14 @@ BEGIN
   ASSERT CheckRecoveryTicket(ticket_id, '456789', 'V') = owner_id, 'Ticket remains available for signup';
   UPDATE db.recovery_ticket SET attempts = 2 WHERE ticket = ticket_id;
   ASSERT CheckRecoveryTicket(ticket_id, '456789', 'V') IS NULL;
+
+  ticket_id := NewRecoveryTicket(owner_id, '654321', 'invitation test', Now(), Now() + interval '2 minutes');
+  UPDATE db.recovery_ticket SET type = 'V' WHERE ticket = ticket_id;
+  INSERT INTO db.tenant_invite (ticket) VALUES (ticket_id);
+  SELECT result INTO result_ok FROM api.check_registration_code(ticket_id, '654321');
+  ASSERT result_ok IS TRUE;
+  ASSERT (SELECT validToDate = Now() + interval '2 minutes' AND code_expires IS NULL
+            FROM db.recovery_ticket WHERE ticket = ticket_id), 'Invitation keeps its original deadline';
 END;
 $$;
 DO $$

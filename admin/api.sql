@@ -1122,6 +1122,7 @@ CREATE OR REPLACE FUNCTION api.check_registration_code (
 AS $$
 DECLARE
   uUserId           uuid;
+  bInvitation       boolean := false;
 BEGIN
   SELECT ticket INTO pTicket
     FROM db.recovery_ticket
@@ -1133,10 +1134,16 @@ BEGIN
   result := uUserId IS NOT NULL;
 
   IF result THEN
-    UPDATE db.recovery_ticket
-       SET code_expires = validToDate,
-           validToDate = greatest(validToDate, Now() + RegGetPositiveInterval('CONFIG\CurrentProject\Ticket', 'RegistrationWindow', interval '0'))
-     WHERE ticket = pTicket AND code_expires IS NULL;
+    IF to_regclass('db.tenant_invite') IS NOT NULL THEN
+      SELECT EXISTS (SELECT FROM db.tenant_invite WHERE ticket = pTicket) INTO bInvitation;
+    END IF;
+
+    IF NOT bInvitation THEN
+      UPDATE db.recovery_ticket
+         SET code_expires = validToDate,
+             validToDate = greatest(validToDate, Now() + RegGetPositiveInterval('CONFIG\CurrentProject\Ticket', 'RegistrationWindow', interval '0'))
+       WHERE ticket = pTicket AND code_expires IS NULL;
+    END IF;
     PERFORM AddVerificationCode(uUserId, 'P', vCode);
   END IF;
 
