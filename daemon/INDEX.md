@@ -115,3 +115,9 @@ One request is one transaction: `begin` → `call` × n → `end`. The verified 
 For SMS registration the first successful code check opens the `CONFIG\OAuth2\Challenge` interval setting
 `RegistrationWindow` (30 minutes by default). The response reports the remaining session lifetime.
 Repeating the code check within the original code lifetime returns the same deadline.
+
+Step 3 of SMS registration takes `registration.name` as a string of 1 to 100 characters after trimming, or as an
+object with a non-empty `first` and an optional `last`; anything else is `400 invalid_request`. The hook
+`kernel.ChallengeRegistration` receives the name as sent. A 4xx refusal of the hook (for example an e-mail address
+that belongs to another account) is `400 invalid_request` with `error_code` and `error_description`; the work of the
+hook is undone, the session stays verified and the step can be repeated without another code.

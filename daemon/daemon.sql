@@ -1039,7 +1039,14 @@ $$ LANGUAGE sql STABLE
  * For registration, the right code returns registration_required and the
  * current consent documents. Step 3 sends the same auth_session and a
  * registration object containing name, optional email and consent codes.
- * The documents are read again before the registration is completed.
+ * The name is a string of 1 to 100 characters after trimming, or an object with
+ * a non-empty first name and an optional last name; anything else is 400
+ * invalid_request (Invalid parameter: registration). The documents are read
+ * again before the registration is completed. A 4xx refusal of the registration
+ * hook (for example an e-mail address that belongs to another account) is 400
+ * invalid_request with error_code (its ERR-GGG-CCC identifier) and
+ * error_description; the verified session stays open and the step can be
+ * repeated with other data without another code.
  *
  * Only a client marked by SetAudienceAuthorizationChallenge is served; the client
  * is not authenticated by a secret. Code requests are limited per phone number,
@@ -1093,6 +1100,7 @@ DECLARE
   bRegistration     boolean;
   bComplete         boolean;
   bPhoneOccupied    boolean;
+  bNameValid        boolean;
 
   jRegistration     jsonb;
   jDocuments        jsonb;
@@ -1216,13 +1224,25 @@ BEGIN
 
     IF bComplete THEN
       jRegistration := pPayload->'registration';
+
+      -- The name is a non-empty string of up to 100 characters after trimming, or
+      -- an object with a non-empty first name and an optional last name.
+      bNameValid := CASE jsonb_typeof(jRegistration->'name')
+          WHEN 'string' THEN
+            char_length(coalesce(btrim(jRegistration->>'name', E' \t\r\n'), '')) BETWEEN 1 AND 100
+          WHEN 'object' THEN
+            jsonb_typeof(jRegistration#>'{name,first}') = 'string'
+            AND char_length(coalesce(btrim(jRegistration#>>'{name,first}', E' \t\r\n'), '')) BETWEEN 1 AND 100
+            AND (NOT (jRegistration->'name') ? 'last'
+                 OR jsonb_typeof(jRegistration#>'{name,last}') = 'null'
+                 OR (jsonb_typeof(jRegistration#>'{name,last}') = 'string'
+                     AND char_length(btrim(jRegistration#>>'{name,last}', E' \t\r\n')) <= 100))
+          ELSE false
+          END;
+
       IF pPayload ? 'otp'
          OR jsonb_typeof(jRegistration) IS DISTINCT FROM 'object'
-         OR jsonb_typeof(jRegistration->'name') IS DISTINCT FROM 'object'
-         OR jsonb_typeof(jRegistration#>'{name,first}') IS DISTINCT FROM 'string'
-         OR jsonb_typeof(jRegistration#>'{name,last}') IS DISTINCT FROM 'string'
-         OR nullif(btrim(jRegistration#>>'{name,first}'), '') IS NULL
-         OR nullif(btrim(jRegistration#>>'{name,last}'), '') IS NULL
+         OR NOT bNameValid
          OR (jRegistration ? 'email' AND jsonb_typeof(jRegistration->'email') NOT IN ('string', 'null'))
          OR (jRegistration ? 'consents' AND jsonb_typeof(jRegistration->'consents') IS DISTINCT FROM 'array') THEN
         RETURN json_build_object('code', 400, 'body', json_build_object('error', 'invalid_request', 'error_description', 'Invalid parameter: registration'));
@@ -1340,6 +1360,23 @@ BEGIN
             IF NOT bPhoneOccupied THEN
               RAISE;
             END IF;
+          WHEN others THEN
+            GET STACKED DIAGNOSTICS ErrorMessage = MESSAGE_TEXT;
+
+            SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(ErrorMessage);
+
+            -- The hook refused this registration for a reason the client can correct
+            -- (for example an e-mail address that belongs to another account). The
+            -- work of the hook is rolled back with this block; the verified session
+            -- stays open, so the request can be repeated without another code.
+            IF ErrorCode BETWEEN 400 AND 499 AND vErrorId IS NOT NULL THEN
+              -- The text names the address the user typed: the log keeps the identifier only.
+              PERFORM WriteToEventLog('W', ErrorCode, 'exception', 'warning', format('The registration hook refused the request: %s.', vErrorId));
+              PERFORM SignOut(vSystemSession);
+              RETURN json_build_object('code', 400, 'body', json_build_object('error', 'invalid_request', 'error_code', vErrorId, 'error_description', ErrorMessage));
+            END IF;
+
+            RAISE;
         END;
       END IF;
 
