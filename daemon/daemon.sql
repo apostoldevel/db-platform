@@ -1046,7 +1046,9 @@ $$ LANGUAGE sql STABLE
  * hook (for example an e-mail address that belongs to another account) is 400
  * invalid_request with error_code (its ERR-GGG-CCC identifier) and
  * error_description; the verified session stays open and the step can be
- * repeated with other data without another code.
+ * repeated with other data without another code. Each such refusal counts as an
+ * attempt of the session; once the attempts are used up the session is
+ * invalid_session and a new code is requested.
  *
  * Only a client marked by SetAudienceAuthorizationChallenge is served; the client
  * is not authenticated by a secret. Code requests are limited per phone number,
@@ -1055,7 +1057,7 @@ $$ LANGUAGE sql STABLE
  * CONFIG\OAuth2\Challenge; a missing or non-positive value reads the default:
  * Interval 60 (seconds between two codes to one number), PerHour 5, PerDay 10
  * (codes to one number), HostPerHour 20 (codes from one address), Attempts 5
- * (wrong codes per auth_session), Lifetime 300 (seconds), Length 6 (digits, 6 to 9).
+ * (wrong codes and registration refusals per auth_session), Lifetime 300 (seconds), Length 6 (digits, 6 to 9).
  *
  * RegisterPerHour defaults to 100 queued registration codes across all clients.
  * The registration phone is encrypted with the auth_session until consumed.
@@ -1368,8 +1370,11 @@ BEGIN
             -- The hook refused this registration for a reason the client can correct
             -- (for example an e-mail address that belongs to another account). The
             -- work of the hook is rolled back with this block; the verified session
-            -- stays open, so the request can be repeated without another code.
+            -- stays open, so the request can be repeated without another code. Each
+            -- refusal is counted in the attempts of the session: once they are used
+            -- up the session is not valid and a new code is required.
             IF ErrorCode BETWEEN 400 AND 499 AND vErrorId IS NOT NULL THEN
+              UPDATE db.auth_challenge SET attempts = attempts + 1 WHERE id = r.id;
               -- The text names the address the user typed: the log keeps the identifier only.
               PERFORM WriteToEventLog('W', ErrorCode, 'exception', 'warning', format('The registration hook refused the request: %s.', vErrorId));
               PERFORM SignOut(vSystemSession);
