@@ -182,6 +182,35 @@ $$ LANGUAGE plpgsql STABLE
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- GuardServiceSession ---------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Route guard: a service session only — a session of a user of group
+ *        system that is not the session of a public client. The group alone is
+ *        not enough: it holds the user of every OAuth 2.0 client, the public
+ *        ones included, whose secret ships in the application. For a route a
+ *        server-side caller uses on behalf of nobody (the confirmation page of
+ *        a letter).
+ * @param {text} pPath - Path after /api/v2
+ * @param {jsonb} pPayload - Request body
+ * @param {text} pMethod - HTTP method
+ * @return {boolean}
+ * @since 1.2.55
+ */
+CREATE OR REPLACE FUNCTION GuardServiceSession (
+  pPath         text,
+  pPayload      jsonb,
+  pMethod       text
+) RETURNS       boolean
+AS $$
+BEGIN
+  RETURN current_session() IS NOT NULL AND coalesce(IsSystem(), false) AND NOT coalesce(IsPublicClientSession(), true);
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- GuardRead -------------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
@@ -297,6 +326,7 @@ BEGIN
   PERFORM RegisterRouteGuard('kladr', 'GuardRead', ARRAY['GET']);
   PERFORM RegisterRouteGuard('locales', 'GuardRead', ARRAY['GET']);
   PERFORM RegisterRouteGuard('me', 'GuardSession', ARRAY['GET', 'PATCH']);
+  PERFORM RegisterRouteGuard('me/actions/change-password', 'GuardSession', ARRAY['POST']);
   PERFORM RegisterRouteGuard('me/event-log', 'GuardSession', ARRAY['GET']);
   PERFORM RegisterRouteGuard('me/signout', 'GuardSession', ARRAY['POST']);
   PERFORM RegisterRouteGuard('messages', 'GuardSession', ARRAY['GET', 'PATCH', 'POST']);
@@ -320,6 +350,8 @@ BEGIN
   PERFORM RegisterRouteGuard('users', 'GuardAdministrator', ARRAY['DELETE', 'GET', 'PATCH', 'POST', 'PUT']);
   PERFORM RegisterRouteGuard('vendors', 'GuardRead', ARRAY['GET', 'PATCH', 'POST']);
   PERFORM RegisterRouteGuard('verification', 'GuardAdministrator', ARRAY['GET', 'POST']);
+  PERFORM RegisterRouteGuard('verification/codes', 'GuardAdministrator', ARRAY['GET', 'POST']);
+  PERFORM RegisterRouteGuard('verification/codes/confirm', 'GuardServiceSession', ARRAY['POST']);
   PERFORM RegisterRouteGuard('versions', 'GuardRead', ARRAY['GET', 'PATCH', 'POST']);
 END;
 $$ LANGUAGE plpgsql
@@ -775,7 +807,9 @@ BEGIN
       ('area_member(uuid)', 'administrator'),
       ('area_member_add(uuid,uuid)', 'administrator'),
       ('area_member_delete(uuid,uuid)', 'administrator'),
+      ('change_my_password(text,text)', 'session'),
       ('change_password(uuid,text,text)', 'administrator'),
+      ('class(uuid)', 'session'),
       ('chmodc(uuid,integer,uuid,boolean,boolean)', 'administrator'),
       ('chmodm(uuid,integer,uuid)', 'administrator'),
       ('chmodo(uuid,integer,uuid)', 'administrator'),
@@ -819,7 +853,9 @@ BEGIN
       ('get_entity(uuid)', 'administrator'),
       ('get_event(uuid)', 'administrator'),
       ('get_event_log(bigint)', 'administrator'),
+      ('count_event_type(jsonb,jsonb)', 'administrator'),
       ('get_event_type(uuid)', 'administrator'),
+      ('list_event_type(jsonb,jsonb,integer,integer,jsonb)', 'administrator'),
       ('get_group(uuid)', 'administrator'),
       ('get_interface(uuid)', 'administrator'),
       ('get_listener(text,character varying,text)', 'administrator'),
@@ -862,6 +898,8 @@ BEGIN
       ('list_verification_code(jsonb,jsonb,integer,integer,jsonb)', 'administrator'),
       ('listener(text,character varying,text)', 'administrator'),
       ('member_area(uuid)', 'administrator'),
+      ('my_member_area()', 'session'),
+      ('my_member_interface()', 'session'),
       ('member_area_add(uuid,uuid)', 'administrator'),
       ('member_area_delete(uuid,uuid)', 'administrator'),
       ('member_group(uuid)', 'administrator'),
@@ -917,6 +955,7 @@ BEGIN
       ('current_area()', 'session'),
       ('current_interface()', 'session'),
       ('current_locale()', 'session'),
+      ('decode_my_object_access(uuid)', 'session'),
       ('decode_object_access(uuid,uuid)', 'administrator'),
       ('delete_object_file(uuid,uuid,text,text)', 'session'),
       ('execute_method(uuid,text,jsonb)', 'session'),
@@ -978,6 +1017,9 @@ BEGIN
       ('set_session_locale(uuid)', 'session'),
       ('set_session_oper_date(timestamp with time zone)', 'session')
      ) AS f(signature, level);
+
+  -- the one function that runs a part of its work in the system context (a service session confirms an email code)
+  PERFORM RegisterGatewayFunction('confirm_email_code(uuid)', 'session', true);
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER

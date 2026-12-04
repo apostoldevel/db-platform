@@ -87,6 +87,64 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- api.confirm_email_code ------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Confirm an email address by the code of the letter, for a server-side
+ *        caller with no user session of its own (the page a letter links to).
+ *        Only an email code: it is a UUID, so the parameter is one and a value
+ *        of any other shape is refused by the cast; a phone code is confirmed
+ *        under the person's own session, never here. Only a service
+ *        session: a session of a public client or of a person is refused.
+ *
+ *        The profile flag is set as in ConfirmVerificationCode. The client
+ *        action "confirm" needs rights the service session lacks, so it runs
+ *        in the system context (EnterSystemContext / LeaveSystemContext, which
+ *        put the caller's session back), not by a substitution of the user:
+ *        the form can be registered for the gateway.
+ * @param {uuid} pCode - Code from the letter
+ * @param {bool} result - (OUT) TRUE on successful confirmation
+ * @param {text} message - (OUT) Human-readable result message
+ * @return {record} - {result, message}
+ * @throws AccessDenied - the session is not a service session
+ * @see ConfirmVerificationCode, api.confirm_verification_code
+ * @since 1.2.55
+ */
+CREATE OR REPLACE FUNCTION api.confirm_email_code (
+  pCode         uuid,
+  OUT result    bool,
+  OUT message   text
+) RETURNS       record
+AS $$
+DECLARE
+  uUserId       uuid;
+  jContext      jsonb;
+BEGIN
+  IF current_session() IS NULL OR NOT coalesce(IsSystem(), false) OR IsPublicClientSession() THEN
+    PERFORM AccessDenied();
+  END IF;
+
+  uUserId := ConfirmVerificationCode('M', pCode::text);
+
+  result := uUserId IS NOT NULL;
+  message := GetErrorMessage();
+
+  IF result THEN
+    jContext := EnterSystemContext();
+    BEGIN
+      PERFORM DoConfirmEmail(uUserId);
+    EXCEPTION WHEN others THEN
+      PERFORM LeaveSystemContext(jContext);
+      RAISE;
+    END;
+    PERFORM LeaveSystemContext(jContext);
+  END IF;
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- api.get_verification_code ---------------------------------------------------
 --------------------------------------------------------------------------------
 /**

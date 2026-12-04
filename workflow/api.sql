@@ -1757,6 +1757,58 @@ $$ LANGUAGE SQL
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- api.count_event_type --------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Count event types with optional search and filter (for the /api/v2 road,
+ *        where a module reads through functions, not views).
+ * @param {jsonb} pSearch - Search conditions
+ * @param {jsonb} pFilter - Exact-match filter object
+ * @return {SETOF bigint} - Record count
+ * @since 1.2.55
+ */
+CREATE OR REPLACE FUNCTION api.count_event_type (
+  pSearch    jsonb DEFAULT null,
+  pFilter    jsonb DEFAULT null
+) RETURNS    SETOF bigint
+AS $$
+BEGIN
+  RETURN QUERY EXECUTE api.sql('api', 'event_type', pSearch, pFilter, 0, null, '{}'::jsonb, '["count(id)"]'::jsonb);
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- api.list_event_type ---------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief List event types with optional filters (for the /api/v2 road, where a
+ *        module reads through functions, not views).
+ * @param {jsonb} pSearch - Search conditions
+ * @param {jsonb} pFilter - Filter: '{"<field>": "<value>"}'
+ * @param {integer} pLimit - Maximum number of rows to return
+ * @param {integer} pOffSet - Number of rows to skip
+ * @param {jsonb} pOrderBy - Sort by the fields specified in the array
+ * @return {SETOF api.event_type}
+ * @since 1.2.55
+ */
+CREATE OR REPLACE FUNCTION api.list_event_type (
+  pSearch   jsonb DEFAULT null,
+  pFilter   jsonb DEFAULT null,
+  pLimit    integer DEFAULT null,
+  pOffSet   integer DEFAULT null,
+  pOrderBy  jsonb DEFAULT null
+) RETURNS   SETOF api.event_type
+AS $$
+BEGIN
+  RETURN QUERY EXECUTE api.sql('api', 'event_type', pSearch, pFilter, pLimit, pOffSet, pOrderBy);
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 
 CREATE OR REPLACE VIEW api.event
 AS

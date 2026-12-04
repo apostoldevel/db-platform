@@ -59,6 +59,7 @@ Code-based email and phone verification. Generates time-bounded verification cod
 |----------|---------|---------|
 | `api.new_verification_code(pType, pCode, pUserId)` | `SETOF api.verification_code` | Generate code, return record |
 | `api.confirm_verification_code(pType, pCode)` | `record(result bool, message text)` | Confirm code + trigger `DoConfirmEmail`/`DoConfirmPhone` via apibot substitution |
+| `api.confirm_email_code(pCode uuid)` | `record(result bool, message text)` | Confirm an email by the code of the letter, service session only (1.2.55); `DoConfirmEmail` runs in the system context, no substitution; open to the gateway at level `session` (system context) |
 | `api.get_verification_code(pId)` | `SETOF api.verification_code` | Get by ID |
 | `api.count_verification_code(pSearch, pFilter)` | `SETOF bigint` | Count with search/filter |
 | `api.list_verification_code(pSearch, pFilter, pLimit, pOffSet, pOrderBy)` | `SETOF api.verification_code` | List (admin only) |

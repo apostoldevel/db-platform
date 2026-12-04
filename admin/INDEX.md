@@ -183,7 +183,7 @@ defaulting to the platform's own `kernel`, `daemon`, `apibot`.
 
 ### User (15)
 
-`api.add_user`, `api.update_user`, `api.set_user`, `api.delete_user`, `api.get_user`, `api.list_user`, `api.count_user`, `api.change_password`, `api.recovery_password`, `api.check_recovery_ticket`, `api.reset_password`, `api.registration_code*` (3), `api.check_registration_code`, `api.update_profile`, `api.set_user_profile`, `api.set_my_profile` (`profile.sql`: own profile, no user id; `/api/v2` session level), `api.su`, `api.user_lock`, `api.user_unlock`, `api.get_user_iptable`, `api.set_user_iptable`.
+`api.add_user`, `api.update_user`, `api.set_user`, `api.delete_user`, `api.get_user`, `api.list_user`, `api.count_user`, `api.change_password`, `api.recovery_password`, `api.check_recovery_ticket`, `api.reset_password`, `api.registration_code*` (3), `api.check_registration_code`, `api.update_profile`, `api.set_user_profile`, `api.set_my_profile` (`profile.sql`: own profile, no user id; `/api/v2` session level), `api.my_member_area`, `api.my_member_interface`, `api.change_my_password`, `api.decode_my_object_access` (`profile.sql`: the caller's own, no user id; 1.2.55), `api.su`, `api.user_lock`, `api.user_unlock`, `api.get_user_iptable`, `api.set_user_iptable`.
 
 ### Group (8)
 
@@ -270,7 +270,7 @@ Dispatcher: `rest.admin(pPath text, pPayload jsonb)`. Requires `administrator` r
 | `do.sql` | yes | yes | 8 configuration hook stubs |
 | `routine.sql` | yes | yes | 159 kernel functions |
 | `api.sql` | yes | yes | 13 api views + 78 api functions |
-| `profile.sql` | yes | yes | `api.set_my_profile` — the caller's own profile (1.2.47) |
+| `profile.sql` | yes | yes | `api.set_my_profile` — the caller's own profile (1.2.47); `api.my_member_area`, `api.my_member_interface`, `api.change_my_password`, `api.decode_my_object_access` (1.2.55) |
 | `rest.sql` | yes | yes | `rest.admin` dispatcher (64 routes) |
 | `init.sql` | yes | no | Seed area types, scope, areas, interfaces, groups, system users |
 | `create.psql` | - | - | Includes all 8 files |
