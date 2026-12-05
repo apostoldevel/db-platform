@@ -339,6 +339,7 @@ BEGIN
   PERFORM RegisterRouteGuard('programs', 'GuardRead', ARRAY['GET', 'PATCH', 'POST']);
   PERFORM RegisterRouteGuard('references', 'GuardRead', ARRAY['GET', 'PATCH', 'POST']);
   PERFORM RegisterRouteGuard('registry', 'GuardAdministrator', ARRAY['DELETE', 'GET', 'PUT']);
+  PERFORM RegisterRouteGuard('reports', 'GuardSession', ARRAY['GET', 'POST']);
   PERFORM RegisterRouteGuard('resources', 'GuardRead', ARRAY['DELETE', 'GET', 'PATCH', 'POST']);
   PERFORM RegisterRouteGuard('schedulers', 'GuardRead', ARRAY['GET', 'PATCH', 'POST']);
   PERFORM RegisterRouteGuard('search', 'GuardSession', ARRAY['GET']);
@@ -1015,7 +1016,16 @@ BEGIN
       ('set_session_interface(uuid)', 'session'),
       ('set_session_locale(text)', 'session'),
       ('set_session_locale(uuid)', 'session'),
-      ('set_session_oper_date(timestamp with time zone)', 'session')
+      ('set_session_oper_date(timestamp with time zone)', 'session'),
+      -- reports: the functions decide access themselves, as on /api/v1 — a build asks
+      -- CheckReportBuildAccess, a list or a read of a run passes through the AOU of the caller
+      ('list_report_tree(jsonb,jsonb,integer,integer,jsonb)', 'session'),
+      ('list_report(jsonb,jsonb,integer,integer,jsonb)', 'session'),
+      ('build_report_form(uuid,json)', 'session'),
+      ('build_report(uuid,jsonb)', 'session'),
+      ('get_report_ready(uuid)', 'session'),
+      ('list_report_ready(jsonb,jsonb,integer,integer,jsonb)', 'session'),
+      ('count_report_ready(jsonb,jsonb)', 'session')
      ) AS f(signature, level);
 
   -- the one function that runs a part of its work in the system context (a service session confirms an email code)
