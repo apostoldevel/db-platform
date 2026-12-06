@@ -189,7 +189,7 @@ CREATE OR REPLACE FUNCTION GetEncodedTextRFC1342 (
 ) RETURNS   text
 AS $$
 BEGIN
-  RETURN format('=?%s?B?%s?=', pCharSet, encode(pText::bytea, 'base64'));
+  RETURN format('=?%s?B?%s?=', pCharSet, encode(convert_to(pText, pCharSet), 'base64'));
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
@@ -302,14 +302,14 @@ BEGIN
     vBody := vBody || format(E'\r\n--%s\r\n', vBoundary);
     vBody := vBody || format(E'Content-Type: text/plain; charset="%s"\r\n', vCharSet);
     vBody := vBody || format(E'Content-Transfer-Encoding: %s\r\n\r\n', vEncoding);
-    vBody := vBody || encode(pText::bytea, vEncoding);
+    vBody := vBody || encode(convert_to(pText, vCharSet), vEncoding);
   END IF;
 
   IF pHTML IS NOT NULL THEN
     vBody := vBody || format(E'\r\n--%s\r\n', vBoundary);
     vBody := vBody || format(E'Content-Type: text/html; charset="%s"\r\n', vCharSet);
     vBody := vBody || format(E'Content-Transfer-Encoding: %s\r\n\r\n', vEncoding);
-    vBody := vBody || encode(pHTML::bytea, vEncoding);
+    vBody := vBody || encode(convert_to(pHTML, vCharSet), vEncoding);
   END IF;
 
   vBody := vBody || format(E'\r\n--%s--', vBoundary);

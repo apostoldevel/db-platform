@@ -125,7 +125,7 @@ BEGIN
     vHTML := vHTML || E'</html>\n';
   END LOOP;
 
-  PERFORM SetObjectFile(pReady, null, 'index.html', null, length(vHTML), localtimestamp, vHTML::bytea, encode(digest(vHTML, 'md5'), 'hex'), Lines[1], 'data:text/html;base64,');
+  PERFORM SetObjectFile(pReady, null, 'index.html', null, length(vHTML), localtimestamp, convert_to(vHTML, getdatabaseencoding()), encode(digest(vHTML, 'md5'), 'hex'), Lines[1], 'data:text/html;base64,');
 
   PERFORM DoAction(pReady, 'complete');
 EXCEPTION
@@ -143,7 +143,7 @@ WHEN others THEN
 
   vHTML := ReportErrorHTML(ErrorCode, ReportEscapeHTML(ErrorMessage), ReportEscapeHTML(vContext));
 
-  PERFORM SetObjectFile(pReady, null, 'index.html', null, length(vHTML), localtimestamp, vHTML::bytea, encode(digest(vHTML, 'md5'), 'hex'), 'exception', 'data:text/html;base64,');
+  PERFORM SetObjectFile(pReady, null, 'index.html', null, length(vHTML), localtimestamp, convert_to(vHTML, getdatabaseencoding()), encode(digest(vHTML, 'md5'), 'hex'), 'exception', 'data:text/html;base64,');
 END
 $$ LANGUAGE plpgsql
   SECURITY DEFINER
