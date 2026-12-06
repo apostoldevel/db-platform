@@ -72,9 +72,14 @@ DECLARE
   result_ok boolean;
   value text;
 BEGIN
-  FOREACH value IN ARRAY ARRAY['', 'invalid', '0', '-5 minutes'] LOOP
+  FOREACH value IN ARRAY ARRAY['', 'invalid', '0', '-5 minutes', '30', ' +30.5 '] LOOP
     PERFORM RegSetValueString('CURRENT_CONFIG', key_path, 'RegistrationWindow', value, null);
     ASSERT RegGetPositiveInterval(key_path, 'RegistrationWindow', interval '30 minutes') = interval '30 minutes';
+  END LOOP;
+  FOREACH value IN ARRAY ARRAY['30 days', '31 days', '90 days', '1 month'] LOOP
+    PERFORM RegSetValueString('CURRENT_CONFIG', key_path, 'RegistrationWindow', value, null);
+    ASSERT RegGetPositiveInterval(key_path, 'RegistrationWindow', interval '30 minutes')::text = '30 days',
+           'Expected a maximum of 30 days';
   END LOOP;
   PERFORM RegSetValueString('CURRENT_CONFIG', key_path, 'RegistrationWindow', '15 minutes', null);
   PERFORM RegSetValueInteger('CURRENT_CONFIG', key_path, 'Attempts', 2, null);
@@ -116,6 +121,8 @@ DECLARE
   session_code text;
   ticket_id uuid;
   next_id uuid;
+  recovery_id uuid;
+  other_id uuid;
 BEGIN
   SELECT secret INTO STRICT client_secret FROM oauth2.audience WHERE code = system_client;
   session_code := SignIn(CreateSystemOAuth2(), system_client, client_secret, 'registration test', '127.0.0.1');
@@ -134,9 +141,18 @@ BEGIN
          validToDate = Now() - interval '10 seconds', issued_expires = Now() - interval '10 seconds' WHERE ticket = ticket_id;
   next_id := api.registration_code_by_phone(phone);
   ASSERT NOT EXISTS (SELECT FROM db.recovery_ticket WHERE ticket = next_id), 'Resend interval still active';
-  UPDATE db.recovery_ticket SET validFromDate = Now() - interval '70 seconds' WHERE ticket = ticket_id;
+  ASSERT (SELECT used IS NULL FROM db.recovery_ticket WHERE ticket = ticket_id), 'Suppressed resend preserves ticket';
+  UPDATE db.recovery_ticket SET validFromDate = Now() - interval '70 seconds',
+         validToDate = Now() + interval '2 minutes', issued_expires = Now() + interval '2 minutes' WHERE ticket = ticket_id;
+  recovery_id := NewRecoveryTicket(GetUser('admin'), '123456', encode(digest(phone, 'sha1'), 'hex'),
+                                  Now() - interval '1 hour', Now() + interval '1 hour');
+  other_id := NewRecoveryTicket(GetUser('admin'), '123456', 'another phone', Now(), Now() + interval '3 minutes');
+  UPDATE db.recovery_ticket SET type = 'V' WHERE ticket = other_id;
   next_id := api.registration_code_by_phone(phone);
   ASSERT EXISTS (SELECT FROM db.recovery_ticket WHERE ticket = next_id), 'Resend interval elapsed';
+  ASSERT (SELECT used IS NOT NULL FROM db.recovery_ticket WHERE ticket = ticket_id), 'Previous phone ticket closed';
+  ASSERT (SELECT count(*) = 3 FROM db.recovery_ticket WHERE ticket IN (next_id, recovery_id, other_id) AND used IS NULL),
+         'New ticket, recovery ticket and other phone remain available';
   UPDATE db.recovery_ticket SET validFromDate = Now() - interval '1 seconds', validToDate = Now() WHERE ticket = next_id;
   next_id := api.registration_code_by_phone(phone);
   ASSERT EXISTS (SELECT FROM db.recovery_ticket WHERE ticket = next_id), 'Early closure releases resend';

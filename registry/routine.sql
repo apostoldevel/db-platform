@@ -1261,10 +1261,22 @@ CREATE OR REPLACE FUNCTION RegGetPositiveInterval (
 ) RETURNS       interval
 AS $$
 DECLARE
+  vValue        text;
   iValue        interval;
 BEGIN
-  iValue := RegGetValueString('CURRENT_CONFIG', pSubKey, pValueName, null)::interval;
+  vValue := RegGetValueString('CURRENT_CONFIG', pSubKey, pValueName, null);
+  IF vValue ~ '^[[:space:]]*[@]?[[:space:]]*[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)[[:space:]]*(ago[[:space:]]*)?$' THEN
+    RAISE WARNING 'Interval setting % requires a unit; using its default', pValueName;
+    RETURN pDefault;
+  END IF;
+  iValue := vValue::interval;
   IF iValue > interval '0' AND isfinite(iValue) THEN
+    IF extract(year FROM iValue) <> 0 OR extract(month FROM iValue) <> 0 THEN
+      iValue := justify_interval(iValue);
+    END IF;
+    IF iValue >= interval '30 days' THEN
+      RETURN interval '30 days';
+    END IF;
     RETURN iValue;
   END IF;
   RETURN pDefault;

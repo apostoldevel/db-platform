@@ -1022,6 +1022,9 @@ DECLARE
 BEGIN
   vInitiator := encode(digest(pPhone, 'sha1'), 'hex');
 
+  -- Serialize the resend decision and ticket replacement for this phone.
+  PERFORM pg_advisory_xact_lock(hashtextextended('registration-phone:' || vInitiator, 0));
+
   PERFORM
     FROM db.recovery_ticket
    WHERE initiator = vInitiator
@@ -1068,6 +1071,10 @@ BEGIN
 
     -- A registration code, not a password reset: see api.registration_code_by_email.
     UPDATE db.recovery_ticket SET type = 'V', issued_expires = validToDate WHERE ticket = uTicket;
+    IF FOUND THEN
+      UPDATE db.recovery_ticket SET used = Now()
+       WHERE initiator = vInitiator AND type = 'V' AND used IS NULL AND ticket <> uTicket;
+    END IF;
   END IF;
 
   RETURN coalesce(uTicket, gen_random_uuid());
