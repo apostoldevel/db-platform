@@ -1057,7 +1057,8 @@ $$ LANGUAGE sql STABLE
  * CONFIG\OAuth2\Challenge; a missing or non-positive value reads the default:
  * Interval 60 (seconds between two codes to one number), PerHour 5, PerDay 10
  * (codes to one number), HostPerHour 20 (codes from one address), Attempts 5
- * (wrong codes and registration refusals per auth_session), Lifetime 300 (seconds), Length 6 (digits, 6 to 9).
+ * (wrong codes and registration refusals per auth_session), Lifetime 300 (seconds), Length 6 (digits, 4 to 9;
+ * a value below 4 reads 4, above 9 reads 9). With Length below 6 Attempts is at most 3.
  *
  * RegisterPerHour defaults to 100 queued registration codes across all clients.
  * The registration phone is encrypted with the auth_session until consumed.
@@ -1188,7 +1189,13 @@ BEGIN
   nHostPerHour := coalesce(NULLIF(greatest(RegGetValueInteger('CURRENT_CONFIG', cKey, 'HostPerHour', null), 0), 0), 20);
   nAttempts := coalesce(NULLIF(greatest(RegGetValueInteger('CURRENT_CONFIG', cKey, 'Attempts', null), 0), 0), 5);
   nLifetime := coalesce(NULLIF(greatest(RegGetValueInteger('CURRENT_CONFIG', cKey, 'Lifetime', null), 0), 0), 300);
-  nLength := least(greatest(coalesce(RegGetValueInteger('CURRENT_CONFIG', cKey, 'Length', null), 6), 6), 9);
+  -- The length of the code: 4 to 9 digits, 6 by default (a missing or non-positive
+  -- value). With a code shorter than 6 digits the attempts of a session are capped at 3.
+  nLength := least(greatest(coalesce(NULLIF(greatest(RegGetValueInteger('CURRENT_CONFIG', cKey, 'Length', null), 0), 0), 6), 4), 9);
+
+  IF nLength < 6 THEN
+    nAttempts := least(nAttempts, 3);
+  END IF;
 
   bRegistration := bRegistration AND ChallengeRegistrationAvailable();
   bComplete := coalesce(pPayload ? 'registration', false);
