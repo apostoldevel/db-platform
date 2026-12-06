@@ -6797,6 +6797,48 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- FUNCTION UpdateSessionUserStats ---------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Marks the user online and records the last input and IP in the profile.
+ *        A row another transaction holds is skipped, never waited for. The
+ *        user row is written only when its online bits are not set yet.
+ * @param {uuid} pUserId - User identifier
+ * @param {uuid} pScope - Scope of the profile
+ * @param {inet} pHost - Client IP address
+ * @return {void}
+ * @since 1.2.57
+ */
+CREATE OR REPLACE FUNCTION UpdateSessionUserStats (
+  pUserId       uuid,
+  pScope        uuid,
+  pHost         inet DEFAULT null
+)
+RETURNS         void
+AS $$
+BEGIN
+  PERFORM FROM db.user
+    WHERE id = pUserId AND (get_bit(status, 2) = 0 OR get_bit(status, 3) = 1)
+      FOR NO KEY UPDATE SKIP LOCKED;
+
+  IF FOUND THEN
+    UPDATE db.user SET status = set_bit(set_bit(status, 3, 0), 2, 1) WHERE id = pUserId;
+  END IF;
+
+  PERFORM FROM db.profile WHERE userid = pUserId AND scope = pScope FOR NO KEY UPDATE SKIP LOCKED;
+
+  IF FOUND THEN
+    UPDATE db.profile
+       SET input_last = now(),
+           lc_ip = coalesce(pHost, lc_ip)
+     WHERE userid = pUserId AND scope = pScope;
+  END IF;
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- FUNCTION UpdateSessionStats -------------------------------------------------
 --------------------------------------------------------------------------------
 /**
@@ -6838,22 +6880,7 @@ BEGIN
    WHERE s.code = pSession;
 
   IF FOUND THEN
-    PERFORM FROM db.user
-      WHERE id = uUserId AND (get_bit(status, 2) = 0 OR get_bit(status, 3) = 1)
-        FOR NO KEY UPDATE SKIP LOCKED;
-
-    IF FOUND THEN
-      UPDATE db.user SET status = set_bit(set_bit(status, 3, 0), 2, 1) WHERE id = uUserId;
-    END IF;
-
-    PERFORM FROM db.profile WHERE userid = uUserId AND scope = uScope FOR NO KEY UPDATE SKIP LOCKED;
-
-    IF FOUND THEN
-      UPDATE db.profile
-         SET input_last = now(),
-             lc_ip = coalesce(pHost, lc_ip)
-       WHERE userid = uUserId AND scope = uScope;
-    END IF;
+    PERFORM UpdateSessionUserStats(uUserId, uScope, pHost);
 
     PERFORM FROM db.session WHERE code = pSession FOR NO KEY UPDATE SKIP LOCKED;
 
@@ -6945,6 +6972,13 @@ $$ LANGUAGE plpgsql
 /**
  * @brief Resumes a session by session key. Validates the session, checks user status and IP,
  *        updates session stats, and returns the current authorization token.
+ *
+ *        With a salt the session row is written first, and no user or profile
+ *        row is waited for after it. A change of the session context takes the
+ *        session, then the profile (SetSessionLocale, SetArea), so waiting for
+ *        the user or the profile here would close a cycle with it (40P01). The
+ *        session is written once: a second write of the same row in one
+ *        transaction re-checks its foreign keys, which waits for the user row.
  * @param {varchar} pSession - Session code
  * @param {text} pAgent - User-Agent string
  * @param {inet} pHost - Client IP address
@@ -6990,13 +7024,6 @@ BEGIN
     PERFORM SetNotificationMode(true);
 
     IF pSalt IS NOT NULL THEN
-      UPDATE db.user SET status = set_bit(set_bit(status, 3, 0), 2, 1) WHERE id = up.id;
-
-      UPDATE db.profile
-         SET input_last = now(),
-             lc_ip = coalesce(pHost, lc_ip)
-       WHERE userid = up.id AND scope = uScope;
-
       UPDATE db.session
          SET updated = localtimestamp,
              agent = coalesce(pAgent, agent),
@@ -7004,6 +7031,8 @@ BEGIN
              salt = coalesce(pSalt, salt)
        WHERE code = pSession
       RETURNING token INTO nToken;
+
+      PERFORM UpdateSessionUserStats(uUserId, uScope, pHost);
     END IF;
 
     RETURN GetToken(nToken);

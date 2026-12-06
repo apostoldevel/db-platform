@@ -124,7 +124,7 @@ User management, authentication, authorization, sessions, and access control. Th
 
 ### Session Management (~10)
 
-`SetCurrentSession`, `GetCurrentSession`, `current_session`, `session_secret`, `SessionIn`, `SessionOut`, `SessionClose`, `ValidSession`, `CheckSession`, `CheckOffline`, `UpdateSessionStats`, `CheckSessionLimit`.
+`SetCurrentSession`, `GetCurrentSession`, `current_session`, `session_secret`, `SessionIn`, `SessionOut`, `SessionClose`, `ValidSession`, `CheckSession`, `CheckOffline`, `UpdateSessionStats`, `UpdateSessionUserStats`, `CheckSessionLimit`.
 
 ### Token & Cryptography (~20)
 
