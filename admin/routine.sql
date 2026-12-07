@@ -7045,11 +7045,53 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- FUNCTION IsSystemContextLogin -----------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Whether the login or logout in progress is the system client of a
+ *        system context. Both must hold: EnterSystemContext() or
+ *        LeaveSystemContext() has raised the transaction-local setting
+ *        context.system_login, and the user is a client of the 'system'
+ *        application. The setting alone changes nothing for any other user.
+ * @param {text} pRoleName - Username (login)
+ * @return {boolean}
+ * @see EnterSystemContext
+ * @since 1.2.57
+ */
+CREATE OR REPLACE FUNCTION IsSystemContextLogin (
+  pRoleName     text
+) RETURNS       boolean
+AS $$
+BEGIN
+  IF current_setting('context.system_login', true) IS DISTINCT FROM 'on' THEN
+    RETURN false;
+  END IF;
+
+  PERFORM FROM oauth2.audience a
+    WHERE a.application = GetApplication('system') AND lower(a.code) = lower(pRoleName);
+
+  RETURN FOUND;
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   STABLE
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- Login -----------------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
  * @brief Authenticates a user by username and password. Creates a new session,
  *        checks all pre-conditions (lock, expiry, IP), and logs the event.
+ *
+ *        The login of a system context writes no login marks (the online bits
+ *        and lock date of the user, the counters, last input and IP of the
+ *        profile). They would be held until COMMIT, and every system context
+ *        is a login of one account: each would queue behind the longest open
+ *        transaction holding one, and a transaction that held a row of its own
+ *        before entering would close a cycle with one that took the same row
+ *        after (40P01). Such a login therefore does not serialise callers: work
+ *        that must not run twice at once has to lock what it reads.
  * @param {bigint} pOAuth2 - OAuth 2.0 session parameters identifier
  * @param {text} pRoleName - Username (login)
  * @param {text} pPassword - Password
@@ -7143,14 +7185,16 @@ BEGIN
     PERFORM SetAccessMode(NOT IsUserRole(GetGroup('administrator'), up.id));
     PERFORM SetNotificationMode(true);
 
-    UPDATE db.user SET status = set_bit(set_bit(status, 3, 0), 2, 1), lock_date = null WHERE id = up.id;
+    IF NOT IsSystemContextLogin(up.username) THEN
+      UPDATE db.user SET status = set_bit(set_bit(status, 3, 0), 2, 1), lock_date = null WHERE id = up.id;
 
-    UPDATE db.profile
-       SET input_error = 0,
-           input_count = input_count + 1,
-           input_last = now(),
-           lc_ip = pHost
-     WHERE userid = up.id AND scope = uScope;
+      UPDATE db.profile
+         SET input_error = 0,
+             input_count = input_count + 1,
+             input_last = now(),
+             lc_ip = pHost
+       WHERE userid = up.id AND scope = uScope;
+    END IF;
 
     PERFORM DoLogin(up.id);
 
@@ -7220,7 +7264,7 @@ BEGIN
 
     SELECT * INTO up FROM db.user WHERE type = 'U' AND lower(username) = lower(pRoleName);
 
-    IF FOUND AND NOT up.readonly THEN
+    IF FOUND AND NOT up.readonly AND NOT IsSystemContextLogin(up.username) THEN
       UPDATE db.profile
          SET input_error = input_error + 1,
              input_error_last = now(),
@@ -7258,7 +7302,9 @@ $$ LANGUAGE plpgsql
  *        for the right. SessionOut calls this after the logout ACL check;
  *        daemon.session_revoke calls it for the holder of a live token
  *        (RFC 7009 knows no refusal by the user's rights). Optionally closes
- *        all user sessions. Marks the user as offline when no sessions remain.
+ *        all user sessions. Marks the user as offline when no sessions remain,
+ *        except for the system client of a system context, which was never
+ *        marked online by it (see Login).
  * @param {varchar} pSession - Session code
  * @param {boolean} pCloseAll - true to close all sessions for the user
  * @param {text} pMessage - Optional log message
@@ -7300,7 +7346,7 @@ BEGIN
 
     SELECT count(code) INTO nCount FROM db.session WHERE userid = uUserId;
 
-    IF nCount = 0 THEN
+    IF nCount = 0 AND NOT IsSystemContextLogin(GetUserName(uUserId)) THEN
       UPDATE db.user SET status = set_bit(set_bit(status, 3, 1), 2, 0) WHERE id = uUserId;
       UPDATE db.profile SET state = B'000' WHERE userid = uUserId AND scope = current_scope();
     END IF;
@@ -7656,6 +7702,7 @@ DECLARE
   vSecret       text;
   vPrevious     text;
   vSession      text;
+  vFlag         text;
 BEGIN
   -- The three server roles this platform creates and connects as. Not 'admin':
   -- that is a DBA login with CREATEROLE, it reaches kernel through membership in
@@ -7702,7 +7749,14 @@ BEGIN
 
   vPrevious := current_session();
 
+  -- Raised around this login only, so that it writes no marks (see Login).
+  -- SignIn does not raise; anything that does rolls the setting back with it.
+  vFlag := current_setting('context.system_login', true);
+  PERFORM set_config('context.system_login', 'on', true);
+
   vSession := SignIn(CreateSystemOAuth2(), vClient, vSecret);
+
+  PERFORM set_config('context.system_login', coalesce(vFlag, ''), true);
 
   IF vSession IS NULL THEN
     PERFORM AuthenticateError(GetErrorMessage());
@@ -7751,6 +7805,7 @@ DECLARE
   vSession      text;
   vRestore      text;
   vSecret       text;
+  vFlag         text;
 BEGIN
   IF pContext IS NULL THEN
     RETURN;
@@ -7796,7 +7851,10 @@ BEGIN
     -- exists to stop.
     BEGIN
       IF ValidSession(vSession) THEN
+        vFlag := current_setting('context.system_login', true);
+        PERFORM set_config('context.system_login', 'on', true);
         PERFORM SessionOut(vSession, false);
+        PERFORM set_config('context.system_login', coalesce(vFlag, ''), true);
       END IF;
     EXCEPTION WHEN others THEN
       -- Not silence. A session that is still valid and would not close is a leak,

@@ -140,7 +140,7 @@ User management, authentication, authorization, sessions, and access control. Th
 
 ### ACL & Roles (~10)
 
-`acl`, `GetAccessControlListMask`, `CheckAccessControlList`, `chmod`, `SubstituteUser`, `IsUserRole`, `IsAdmin`, `IsAdminOrBot` (1.2.39), `CanPassReadOnly`, `IsReservedUser` (1.2.50), `is_admin`, `EnterSystemContext`, `LeaveSystemContext`.
+`acl`, `GetAccessControlListMask`, `CheckAccessControlList`, `chmod`, `SubstituteUser`, `IsUserRole`, `IsAdmin`, `IsAdminOrBot` (1.2.39), `CanPassReadOnly`, `IsReservedUser` (1.2.50), `is_admin`, `EnterSystemContext`, `LeaveSystemContext`, `IsSystemContextLogin` (1.2.57).
 
 `IsPublicClientSession(pSession)` (1.2.39) — true for a session issued to a public application (`oauth2.application` type `W` web or `N` native) and for a session of any audience whose owner is the user of such a client; false, never `NULL`, for every other one. Two places use the predicate and must agree: `SubstituteUser` (a session of a public client goes only to `apibot` or back to its own owner) and the gates of `api.send_message` / `send_mail` / `send_sms` / `send_push` / `send_push_data` (see [document](../entity/object/document/INDEX.md): such a session sends only as a member of group `message`).
 
@@ -154,6 +154,11 @@ a user, and hands everything back. Restoring is the caller's job and belongs in 
 EXCEPTION block — `LeaveSystemContext` never raises, so it is safe in one. Roles
 allowed through without the substitute-user bit come from `pTrustedRoles`,
 defaulting to the platform's own `kernel`, `daemon`, `apibot`.
+
+Since 1.2.57 the login and logout of a system context write no login marks on the
+system client's `db.user` / `db.profile` rows (`IsSystemContextLogin`), so system
+contexts do not wait for one another there. A caller that relied on that wait to
+run one at a time has to lock what it reads.
 
 ### Locale/Date Context (~10)
 
