@@ -2,7 +2,7 @@
 
 > Platform module #13 | Loaded by `create.psql` line 13
 
-Session context setters — REST API for changing the current session's area, interface, locale, and operational date. Thin wrappers around admin module's `SetSessionArea`, `SetSessionInterface`, `SetSessionLocale`, `SetOperDate`.
+Session context setters — REST API for changing the current session's area, interface, locale, and operational date. Thin wrappers around admin module's `SetSessionArea`, `SetSessionInterface`, `SetSessionLocale`, `SetOperDate`. A locale set here belongs to the session; the user's default in the profile is not changed.
 
 ## Dependencies
 

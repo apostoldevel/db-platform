@@ -162,7 +162,11 @@ run one at a time has to lock what it reads.
 
 ### Locale/Date Context (~10)
 
-`SetOperDate`, `GetOperDate`, `oper_date`, `SetSessionLocale`, `GetSessionLocale`, `locale_code`, `current_locale`, `SetDefaultLocale`, `GetDefaultLocale`, `SetLocale`.
+`SetOperDate`, `GetOperDate`, `oper_date`, `SetSessionLocale`, `GetSessionLocale`, `locale_code`, `current_locale`, `SetDefaultLocale`, `GetDefaultLocale`, `SetLocale`, `GetProjectLocale`.
+
+A new profile takes the locale of the project (`GetProjectLocale`, the registry value `CONFIG\System\LocaleCode`)
+unless the caller names one. `SetSessionLocale` changes the session only; `SetLocale` and `SetDefaultLocale` change
+the user's default (1.2.58).
 
 ### User Context (~6)
 

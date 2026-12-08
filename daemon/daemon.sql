@@ -420,11 +420,11 @@ BEGIN
 
       -- Locale arrives as `ru`, as `ru-RU`, or not at all. GetLocale answers
       -- NULL to a code it does not know, which would leave the profile without
-      -- one -- so fall back to the scope's.
+      -- one -- so fall back to the project's.
       vLocale := jPayload->>coalesce(jClaims->>'locale', 'locale');
 
       profile.scope     := uScope;
-      profile.locale    := coalesce(GetLocale(vLocale), current_locale());
+      profile.locale    := coalesce(GetLocale(vLocale), GetProjectLocale(), current_locale());
       profile.area      := GetAreaGuest(uScope);
       profile.interface := '00000000-0000-4004-a000-000000000003'::uuid;
 

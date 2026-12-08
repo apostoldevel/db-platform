@@ -57,6 +57,29 @@ $$ LANGUAGE sql STABLE STRICT
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- GetProjectLocale ------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Returns the locale of the project, the registry value CONFIG\System\LocaleCode.
+ * @return {uuid} Locale identifier, or NULL when the key is not set or names no locale
+ * @since 1.2.58
+ */
+CREATE OR REPLACE FUNCTION GetProjectLocale()
+RETURNS         uuid
+AS $$
+BEGIN
+  -- The users of the module's init.sql are created before the registry is.
+  IF to_regprocedure('kernel.reggetvaluestring(text,text,text,uuid)') IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  RETURN GetLocale(lower(RegGetValueString('CURRENT_CONFIG', 'CONFIG\System', 'LocaleCode')));
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- CreateProfile ---------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
@@ -66,7 +89,7 @@ $$ LANGUAGE sql STABLE STRICT
  * @param {text} pFamilyName - Family (last) name
  * @param {text} pGivenName - Given (first) name
  * @param {text} pPatronymicName - Patronymic (middle) name
- * @param {uuid} pLocale - Locale identifier
+ * @param {uuid} pLocale - Locale identifier; NULL gives the locale of the project
  * @param {uuid} pArea - Area identifier
  * @param {uuid} pInterface - Interface identifier
  * @param {bool} pEmailVerified - Whether the email is verified
@@ -91,7 +114,7 @@ CREATE OR REPLACE FUNCTION CreateProfile (
 AS $$
 BEGIN
   INSERT INTO db.profile (userid, scope, family_name, given_name, patronymic_name, locale, area, interface, email_verified, phone_verified, picture)
-  VALUES (pUserId, pScope, pFamilyName, pGivenName, pPatronymicName, pLocale, pArea, pInterface, pEmailVerified, pPhoneVerified, pPicture);
+  VALUES (pUserId, pScope, pFamilyName, pGivenName, pPatronymicName, coalesce(pLocale, GetProjectLocale()), pArea, pInterface, pEmailVerified, pPhoneVerified, pPicture);
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
@@ -207,7 +230,7 @@ BEGIN
 
   IF uScope IS NULL THEN
     uScope := r.id;
-    uLocale := GetLocale(locale_code());
+    uLocale := coalesce(GetProjectLocale(), GetLocale(locale_code()));
 
     IF IsUserRole('00000000-0000-4000-a000-000000000001'::uuid, pUserId) THEN -- administrator
       arTypes := ARRAY['00000000-0000-4002-a001-000000000001'::uuid, '00000000-0000-4002-a001-000000000002'::uuid, '00000000-0000-4002-a001-000000000003'::uuid, '00000000-0000-4002-a001-000000000000'::uuid, '00000000-0000-4002-a000-000000000002'::uuid];
@@ -3185,7 +3208,8 @@ $$ LANGUAGE plpgsql
 -- FUNCTION SetSessionLocale ---------------------------------------------------
 --------------------------------------------------------------------------------
 /**
- * @brief Sets the session locale by identifier and persists it as the user's default.
+ * @brief Sets the locale of a session by identifier. The user's default (db.profile) is not changed;
+ *        SetLocale or SetDefaultLocale change it.
  * @param {uuid} pLocale - Locale identifier
  * @param {varchar} pSession - Session code (defaults to current session)
  * @return {void}
@@ -3196,12 +3220,8 @@ CREATE OR REPLACE FUNCTION SetSessionLocale (
   pSession      varchar DEFAULT current_session()
 ) RETURNS       void
 AS $$
-DECLARE
-  uUserId       uuid;
 BEGIN
   UPDATE db.session SET locale = pLocale WHERE code = pSession;
-  SELECT userid INTO uUserId FROM db.session WHERE code = pSession;
-  PERFORM SetDefaultLocale(pLocale, uUserId);
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
@@ -3329,7 +3349,8 @@ $$ LANGUAGE plpgsql
 -- GetDefaultLocale ------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
- * @brief Retrieve the user's default locale from the current scope profile.
+ * @brief Retrieve the user's default locale from the current scope profile; without one, the locale
+ *        of the project, then the locale of the current session.
  * @param {uuid} pUserId - User identifier (defaults to current user)
  * @return {uuid} Locale identifier
  * @since 1.0.0
@@ -3343,8 +3364,8 @@ DECLARE
 BEGIN
   SELECT locale INTO uLocale FROM db.profile WHERE userid = pUserId AND scope = current_scope();
 
-  IF NOT FOUND THEN
-    uLocale := current_locale();
+  IF uLocale IS NULL THEN
+    uLocale := coalesce(GetProjectLocale(), current_locale());
   END IF;
 
   RETURN uLocale;
@@ -4166,7 +4187,7 @@ BEGIN
   SELECT scope INTO uScope FROM db.area WHERE id = current_area();
 
   INSERT INTO db.profile (userid, scope, locale, area, interface)
-  VALUES (pId, uScope, current_locale(), current_area(), '00000000-0000-4004-a000-000000000003');
+  VALUES (pId, uScope, coalesce(GetProjectLocale(), current_locale()), current_area(), '00000000-0000-4004-a000-000000000003');
 
   IF NULLIF(pPassword, '') IS NULL THEN
     pPassword := encode(hmac(vSecret, GetSecretKey(), 'sha1'), 'hex');
@@ -6845,7 +6866,7 @@ $$ LANGUAGE plpgsql
  * @brief Updates session activity statistics: marks user as online, updates last input time and IP.
  *
  *        Statistics, not state, and written at the end of a request whose own
- *        work may already hold rows of the same user (set_session_locale takes
+ *        work may already hold rows of the same user (SetArea and SetLocale take
  *        the session, then the profile). Waiting here for a row another
  *        request holds closes a cycle — user → profile → session against the
  *        order the request's work took — and PostgreSQL answers 40P01 to one
@@ -6975,7 +6996,7 @@ $$ LANGUAGE plpgsql
  *
  *        With a salt the session row is written first, and no user or profile
  *        row is waited for after it. A change of the session context takes the
- *        session, then the profile (SetSessionLocale, SetArea), so waiting for
+ *        session, then the profile (SetArea, SetLocale), so waiting for
  *        the user or the profile here would close a cycle with it (40P01). The
  *        session is written once: a second write of the same row in one
  *        transaction re-checks its foreign keys, which waits for the user row.
