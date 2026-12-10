@@ -463,6 +463,24 @@ $$ LANGUAGE plpgsql
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;
 
+/**
+ * @brief Permanently seal a file. A repeated call succeeds for an existing file.
+ * @param {uuid} pId - File identifier
+ * @return {boolean} - False when the file does not exist
+ */
+CREATE OR REPLACE FUNCTION SealFile(pId uuid) RETURNS boolean
+AS $$
+BEGIN
+  UPDATE db.file SET sealed = true WHERE id = pId AND NOT sealed;
+  IF FOUND THEN
+    RETURN true;
+  END IF;
+  RETURN EXISTS (SELECT FROM db.file WHERE id = pId AND sealed);
+END;
+$$ LANGUAGE plpgsql
+   SECURITY INVOKER
+   SET search_path = kernel, pg_temp;
+
 --------------------------------------------------------------------------------
 -- DeleteFile ------------------------------------------------------------------
 --------------------------------------------------------------------------------

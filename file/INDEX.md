@@ -14,16 +14,17 @@ Hierarchical file system abstraction layer. Supports documents, directories, sym
 
 | Schema | Usage |
 |--------|-------|
-| `db` | 1 table (file) + 5 triggers |
+| `db` | 2 tables + 8 triggers |
 | `kernel` | 4 views (+ `FileAccess`, defined in `entity/object/document`), ~18 functions |
 | `api` | 2 views, 7 functions |
 | `rest` | `rest.file` dispatcher (5 routes) |
 
-## Tables — 1
+## Tables — 2
 
 | Table | Description | Key Columns |
 |-------|-------------|-------------|
-| `db.file` | File/directory/link/storage entries | `id uuid PK`, `root uuid FK(self)`, `parent uuid FK(self)`, `link uuid FK(self)`, `owner uuid FK(user)`, `type char(1)`, `mask bit(9)`, `level int`, `path text`, `name text`, `size int`, `date timestamptz`, `data bytea`, `mime text`, `text text`, `hash text`, `url text`, `done text`, `fail text` |
+| `db.file` | File/directory/link/storage entries | `id uuid PK`, `root uuid FK(self)`, `parent uuid FK(self)`, `link uuid FK(self)`, `owner uuid FK(user)`, `type char(1)`, `mask bit(9)`, `level int`, `path text`, `name text`, `size int`, `date timestamptz`, `data bytea`, `mime text`, `text text`, `hash text`, `url text`, `done text`, `fail text`, `sealed boolean` |
+| `db.file_seal_state` | Records the first seal for snapshot-safe truncation checks | `singleton boolean PK`, `sealed boolean` |
 
 **Type codes:** `-` = file, `d` = directory, `l` = symbolic link, `s` = storage (S3 bucket config).
 
@@ -33,10 +34,13 @@ Hierarchical file system abstraction layer. Supports documents, directories, sym
 
 **Callbacks:** `done` and `fail` columns store qualified function names (`schema.function`) called after async operations.
 
-## Triggers — 5
+## Triggers — 8
 
 | Trigger | Table | Timing | Purpose |
 |---------|-------|--------|---------|
+| `t_file_guard_seal` | `db.file` | BEFORE UPDATE/DELETE | Preserve sealed rows except for URL changes |
+| `t_file_mark_sealed` | `db.file` | AFTER INSERT/UPDATE OF sealed | Record the first file seal |
+| `t_file_guard_truncate` | `db.file` | BEFORE TRUNCATE | Require a table without sealed files |
 | `t_file_insert` | `db.file` | BEFORE INSERT | Auto-set owner, root, normalize path/name, compute URL |
 | `t_file_type` | `db.file` | BEFORE UPDATE | Recalculate URL when type changes |
 | `t_file_path` | `db.file` | BEFORE UPDATE | Normalize and recalculate URL on path change |
@@ -72,6 +76,7 @@ Hierarchical file system abstraction layer. Supports documents, directories, sym
 | `AddFile(pRoot, pParent, pName, pType, pOwner, pMask, ...)` | `uuid` | Validate callbacks, call NewFile |
 | `EditFile(pId, pRoot, pParent, pName, pOwner, pMask, ...)` | `boolean` | Partial update with COALESCE; same gate at the destination (a move into `/public` or new bytes there) |
 | `SetFile(pId, pType, pMask, pOwner, ...)` | `uuid` | Upsert: AddFile if NULL, else EditFile |
+| `SealFile(pId uuid)` | `boolean` | Permanently seal an existing row. Returns false for an unknown identifier. Runs with the caller’s table privileges. |
 | `DeleteFile(pId)` | `boolean` | Single file deletion |
 | `DeleteFiles(pId)` | `void` | Recursive cascade delete (children first) |
 

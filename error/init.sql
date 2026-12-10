@@ -757,6 +757,16 @@ SELECT RegisterError('ERR-400-093', 400, 'E', 'validation', 'fr', 'La zone « %s
 SELECT RegisterError('ERR-400-093', 400, 'E', 'validation', 'it', 'L''area "%s" non può essere posta sotto "%s": si creerebbe un ciclo', 'Il genitore richiesto è l''area stessa o uno dei suoi discendenti.', 'Scegliere un genitore al di fuori del sottoalbero dell''area.');
 SELECT RegisterError('ERR-400-093', 400, 'E', 'validation', 'es', 'El área «%s» no puede colocarse bajo «%s»: se formaría un ciclo', 'El padre solicitado es la propia área o uno de sus descendientes.', 'Elija un padre fuera del subárbol del área.');
 
+-- ERR-400-094: Sealed file
+SELECT RegisterError('ERR-400-094', 400, 'E', 'validation', 'en', 'File is sealed');
+SELECT RegisterError('ERR-400-094', 400, 'E', 'validation', 'ru', 'Файл запечатан');
+SELECT RegisterError('ERR-400-094', 400, 'E', 'validation', 'de', 'Die Datei ist versiegelt');
+SELECT RegisterError('ERR-400-094', 400, 'E', 'validation', 'fr', 'Le fichier est scellé');
+SELECT RegisterError('ERR-400-094', 400, 'E', 'validation', 'es', 'El archivo está sellado');
+SELECT RegisterError('ERR-400-094', 400, 'E', 'validation', 'it', 'Il file è sigillato');
+SELECT RegisterError('ERR-400-094', 400, 'E', 'validation', 'cs', 'Soubor je zapečetěn');
+SELECT RegisterError('ERR-400-094', 400, 'E', 'validation', 'sk', 'Súbor je zapečatený');
+
 --------------------------------------------------------------------------------
 -- Group 400: System errors ----------------------------------------------------
 --------------------------------------------------------------------------------
