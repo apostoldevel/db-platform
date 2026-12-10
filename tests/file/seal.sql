@@ -2,7 +2,15 @@
 BEGIN;
 SELECT plan(18);
 
-SELECT lives_ok('TRUNCATE db.file CASCADE', 'unsealed files can be truncated');
+-- Detach incoming foreign keys for this transaction so truncation exercises
+-- the file trigger without truncating tables that reference files.
+SELECT format('ALTER TABLE %s DROP CONSTRAINT %I', conrelid::regclass, conname)
+  FROM pg_constraint
+ WHERE contype = 'f' AND confrelid = 'db.file'::regclass
+   AND conrelid <> confrelid AND conparentid = 0
+\gexec
+
+SELECT lives_ok('TRUNCATE db.file', 'unsealed files can be truncated');
 INSERT INTO db.file (id, parent, owner, type, level, path, name, data)
 SELECT gen_random_uuid(), NULL, id, 'd', 0, '/', 'seal-test', NULL
 FROM db.user LIMIT 1;
@@ -29,7 +37,7 @@ SELECT throws_like($q$SELECT DeleteFile(id) FROM db.file WHERE name = 'second'$q
 SELECT throws_like($q$SELECT DeleteFiles(id) FROM db.file WHERE name = 'seal-test'$q$,
                    'ERR-400-094:%', 'recursive deletion');
 SELECT is((SELECT count(*) FROM db.file), 3::bigint, 'the entire directory survives');
-SELECT throws_like('TRUNCATE db.file CASCADE', 'ERR-400-094:%', 'table truncation');
+SELECT throws_like('TRUNCATE db.file', 'ERR-400-094:%', 'table truncation');
 SELECT ok(DeleteFile(id), 'ordinary file deletion') FROM db.file WHERE name = 'first';
 SELECT * FROM finish();
 ROLLBACK;
