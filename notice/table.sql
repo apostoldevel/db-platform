@@ -13,8 +13,8 @@ CREATE TABLE db.notice (
     text        text NOT NULL,
     category    text NOT NULL,
     status      integer DEFAULT 0 NOT NULL CHECK (status BETWEEN 0 AND 4),
-    created     timestamp DEFAULT Now() NOT NULL,
-    updated     timestamp DEFAULT Now() NOT NULL,
+    created     timestamptz DEFAULT Now() NOT NULL,
+    updated     timestamptz DEFAULT Now() NOT NULL,
     data        jsonb
 );
 
