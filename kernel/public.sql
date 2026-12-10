@@ -126,7 +126,11 @@ DECLARE
   vName         text;
 BEGIN
   FOR r IN
-    SELECT ip.ordinal_position, ip.parameter_name, ip.data_type
+    SELECT ip.ordinal_position, ip.parameter_name,
+           CASE WHEN pDataType AND ip.data_type = 'ARRAY'
+                THEN format_type(format('%I.%I', ip.udt_schema, ip.udt_name)::regtype, NULL)
+                ELSE ip.data_type::text
+           END AS data_type
       FROM information_schema.routines ir INNER JOIN information_schema.parameters ip ON ip.specific_name = ir.specific_name
      WHERE ir.specific_schema = pSchema
        AND ir.routine_name = pRoutine
