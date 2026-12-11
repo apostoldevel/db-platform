@@ -31,7 +31,7 @@ All FK columns have `ON DELETE CASCADE`.
 
 | Trigger | Table | Timing | Purpose |
 |---------|-------|--------|---------|
-| `t_notification_after_insert` | `db.notification` | AFTER INSERT | Routes to pg_notify channels based on entity/class/action |
+| `t_notification_after_insert` | `db.notification` | AFTER INSERT | Routes to pg_notify channels based on entity/class/action; a row marked by `MuteNotification` with no change of state is not sent on `notify` |
 
 **Routing rules:**
 - Always: `pg_notify('notify', row_to_json(NEW))`
@@ -55,6 +55,7 @@ All FK columns have `ON DELETE CASCADE`.
 | `CreateNotification(pEntity, pClass, pAction, pMethod, pStateOld, pStateNew, pObject, pUserId, pDateTime)` | `uuid` | Direct insert |
 | `EditNotification(pId, ...)` | `void` | Coalesce-based update |
 | `AddNotification(pClass, pAction, pMethod, pStateOld, pStateNew, pObject, pUserId, pDateTime)` | `void` | Convenience: auto-looks up entity from class |
+| `MuteNotification(pObject, pMethod)` | `void` | Called by an event handler whose run is no news: the notification of this run is stored but not sent on `notify`, unless the state changed; the mark lives to the end of the transaction and is taken once |
 | `Notification(pDateFrom, pUserId)` | `SETOF Notification` | Access-controlled query: filters by aou mask `B'100'` with group membership expansion |
 
 ## Functions (api schema) — 8

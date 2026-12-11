@@ -177,3 +177,34 @@ END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- FUNCTION MuteNotification ---------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Mark the run of a method as no news: its notification is stored, but not sent on the notify channel.
+ *
+ * For a frequent method that usually changes nothing: every send serializes the commits of its transactions with the
+ * others. An event handler calls it when the run changed nothing its subscribers need. The mark lives until the end of
+ * the transaction and is taken once, by the notification of this object and this method; a notification that carries a
+ * change of state is sent all the same. The inbox, outbox and report channels are not affected. Without a running
+ * method (no context) nothing is marked.
+ * @param {uuid} pObject - Object identifier; defaults to the object of the running method
+ * @param {uuid} pMethod - Method identifier; defaults to the running method
+ * @return {void}
+ * @see AddNotification
+ * @since 1.2.59
+ */
+CREATE OR REPLACE FUNCTION MuteNotification (
+  pObject       uuid DEFAULT context_object(),
+  pMethod       uuid DEFAULT context_method()
+) RETURNS       void
+AS $$
+BEGIN
+  IF pObject IS NOT NULL AND pMethod IS NOT NULL THEN
+    PERFORM set_config('notification.mute', concat_ws(':', pObject, pMethod), true);
+  END IF;
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
