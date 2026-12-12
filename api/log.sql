@@ -38,7 +38,7 @@ CREATE INDEX ON db.api_log (eventid);
 /**
  * @brief Record an API request in the log, stripping sensitive fields.
  * @param {text} pPath - Request path
- * @param {jsonb} pJson - Request payload (password/hidden keys are removed)
+ * @param {jsonb} pJson - Request payload (password/hidden/oldpass/newpass and a top-level `code` are removed)
  * @param {double precision} pNonce - Optional cryptographic nonce (microsecond timestamp)
  * @param {text} pSignature - Optional request signature
  * @return {bigint} - Identifier of the new log entry
@@ -78,6 +78,12 @@ BEGIN
 
   IF pJson ? 'newpass' THEN
     pJson := pJson - 'newpass';
+  END IF;
+
+  -- `code` is a session code on /admin/session/get, a verification code and an
+  -- authorization code on other routes. A digest would not hide a short numeric code.
+  IF jsonb_typeof(pJson) = 'object' AND pJson ? 'code' THEN
+    pJson := pJson - 'code';
   END IF;
 
   INSERT INTO db.api_log (session, username, path, json, nonce, signature)

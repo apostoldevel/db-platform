@@ -27,7 +27,8 @@ $$ LANGUAGE sql IMMUTABLE PARALLEL SAFE
  * @since 1.2.36
  *
  * A name rule, not a list: the name (lower case, blanks around it cut) is a credential when it matches
- * http.credential_pattern(). A header name that merely ends with `key` is one too (`X-Api-Key`, `X-AccessKey`,
+ * http.credential_pattern() or is exactly `session` (a session code; the pattern is a substring rule, and `session`
+ * inside a name, as in `session_id`, is no credential). A header name that merely ends with `key` is one too (`X-Api-Key`, `X-AccessKey`,
  * `Sec-WebSocket-Key`: fail closed) — except an idempotency key, which a provider looks a request up by.
  * A bare `key` in a body is not: it names a setting. Neither is `authorization_details` in a body: what the bank
  * said about the authorisation of a payment is evidence, not a credential (as a header name it stays one).
@@ -38,6 +39,7 @@ CREATE OR REPLACE FUNCTION http.is_credential_name (
 ) RETURNS       boolean
 AS $$
   SELECT (n.name ~ http.credential_pattern()
+          OR n.name = 'session'
           OR (pHeader AND n.name ~ 'key$' AND n.name !~ 'idempoten(ce|cy)[-_]?key$'))
      AND (pHeader OR n.name <> 'authorization_details')
     FROM (SELECT lower(btrim(pName, E' \t\r\n')) AS name) n
@@ -141,7 +143,7 @@ $$ LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE
  * hidden whole. Which keys count — http.is_credential_name, body rule. One more case by the shape of the value, not of
  * the name: a `number` key that holds a card number (13–23 digits, blanks and dashes allowed).
  *
- * A document that names no credential and has no `number` key is not walked: one regular expression over its text
+ * A document that names no credential and has no `number` or `session` key is not walked: one regular expression over its text
  * decides (the text may also match a value that merely contains the word — the walk then removes nothing). Large
  * bodies of partner integrations pass through without a recursion in plpgsql.
  */
@@ -154,7 +156,7 @@ BEGIN
     RETURN pJson;
   END IF;
 
-  IF lower(pJson::text) !~ (http.credential_pattern() || '|" *number *"') THEN
+  IF lower(pJson::text) !~ (http.credential_pattern() || '|" *number *"|" *session *"') THEN
     RETURN pJson;
   END IF;
 

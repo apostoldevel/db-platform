@@ -81,7 +81,7 @@ REST API infrastructure: path hierarchy, endpoint registration, route dispatchin
 
 | Function | Returns | Purpose |
 |----------|---------|---------|
-| `AddApiLog(pPath, pJson, pNonce, pSignature)` | `bigint` | Create API log entry |
+| `AddApiLog(pPath, pJson, pNonce, pSignature)` | `bigint` | Create API log entry; drops `password`, `hidden`, `oldpass`, `newpass` and a top-level `code` |
 | `NewApiLog(pPath, pJson, pNonce, pSignature)` | `void` | Create log (no return) |
 | `WriteToApiLog(pPath, pJson, ...)` | `bigint` | Write log with optional nonce/signature |
 | `DeleteApiLog(pId)` | `void` | Remove entry |
