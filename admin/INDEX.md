@@ -82,7 +82,7 @@ User management, authentication, authorization, sessions, and access control. Th
 
 | View | Source |
 |------|--------|
-| `api.session` | `Session` view |
+| `api.session` | `Session` view; `administrator` only (not granted to `apibot`) |
 | `api.user` | `users` (current scope) |
 | `api.users` | `users` (all scopes) |
 | `api.group` | `groups` |
@@ -189,6 +189,7 @@ the user's default (1.2.58).
 ### Session (7)
 
 `api.session(userid,username)`, `api.get_session`, `api.list_session`, `api.count_session`, `api.get_sessions`, `api.check_session`, `api.check_offline`.
+The four that return or count rows of `api.session` (`api.session`, `api.get_session(code)`, `api.list_session`, `api.count_session`) are executable by `administrator` only.
 
 ### User (15)
 

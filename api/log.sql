@@ -190,10 +190,13 @@ $$ LANGUAGE plpgsql
 -- VIEW apiLog -----------------------------------------------------------------
 --------------------------------------------------------------------------------
 
+-- Session is not the session code but a one-way digest of it: the first 40 hex
+-- digits of sha256(code). Rows of one session share it; it cannot be presented
+-- as a session. The column keeps its type, char(40).
 CREATE OR REPLACE VIEW apiLog (Id, DateTime, su, Session, UserName,
   Path, JSON, Nonce, NonceTime, Signature, RunTime, EventId, Error)
 AS
-  SELECT id, datetime, su, session, username,
+  SELECT id, datetime, su, left(encode(sha256(convert_to(session, 'utf8')), 'hex'), 40)::char(40), username,
          path, json, nonce, to_timestamp(nonce / 1000000), signature,
          round(extract(second from runtime)::numeric, 3), eventid, null
     FROM db.api_log;

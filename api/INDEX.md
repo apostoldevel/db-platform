@@ -35,7 +35,7 @@ REST API infrastructure: path hierarchy, endpoint registration, route dispatchin
 | View | Description |
 |------|-------------|
 | `Routs` | All registered routes: method, full path (assembled), endpoint definition |
-| `apiLog` | API log with nonce→timestamp conversion, runtime rounded to 3 decimals |
+| `apiLog` | API log with nonce→timestamp conversion, runtime rounded to 3 decimals; `Session` is a digest of the code (first 40 hex digits of `sha256`), not the code: search the journal of a session by `left(encode(sha256(convert_to(<code>, 'utf8')), 'hex'), 40)` |
 
 ### api schema
 

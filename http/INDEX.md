@@ -28,7 +28,7 @@ HTTP request/response queue with logging and callback mechanism. Provides an out
 
 | View | Source | Grants |
 |------|--------|--------|
-| `http.fetch` | LEFT JOIN `http.request` + `http.response` | `public` |
+| `http.fetch` | LEFT JOIN `http.request` + `http.response` | `administrator`; `daemon` — `state`, `status`, `error`, `dateStart`, `resource` only (no bodies, headers, `data`) |
 
 ## Functions
 

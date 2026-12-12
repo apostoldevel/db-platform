@@ -9,4 +9,12 @@ AS
     FROM http.request t1 LEFT JOIN http.response t2 ON t1.id = t2.request;
 
 GRANT ALL ON http.fetch TO kernel;
-GRANT SELECT ON http.fetch TO public;
+
+-- Request and response bodies, headers and the callback context (data) carry
+-- credentials of integrations and session codes: the whole view is granted to
+-- administrator only. daemon keeps the columns that tell whether, when and
+-- where a request went out (state, status, error, dateStart, resource), and none
+-- of its contents.
+REVOKE ALL ON http.fetch FROM public, daemon, apibot;
+GRANT SELECT ON http.fetch TO administrator;
+GRANT SELECT (state, status, error, dateStart, resource) ON http.fetch TO daemon;

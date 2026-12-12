@@ -350,6 +350,10 @@ AS
 
 GRANT SELECT ON api.session TO administrator;
 
+-- The view carries session codes: administrator only. The default privileges of
+-- schema api grant every new view to apibot as well (kernel/api.sql).
+REVOKE ALL ON api.session FROM apibot;
+
 --------------------------------------------------------------------------------
 -- api.session -----------------------------------------------------------------
 --------------------------------------------------------------------------------
@@ -442,6 +446,17 @@ END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;
+
+-- The rows of api.session, through its functions: administrator only (they are
+-- SECURITY DEFINER and would otherwise hand session codes to any role).
+REVOKE ALL ON FUNCTION api.session(uuid, text) FROM public;
+REVOKE ALL ON FUNCTION api.get_session(varchar) FROM public;
+REVOKE ALL ON FUNCTION api.count_session(jsonb, jsonb) FROM public;
+REVOKE ALL ON FUNCTION api.list_session(jsonb, jsonb, integer, integer, jsonb) FROM public;
+GRANT EXECUTE ON FUNCTION api.session(uuid, text) TO administrator;
+GRANT EXECUTE ON FUNCTION api.get_session(varchar) TO administrator;
+GRANT EXECUTE ON FUNCTION api.count_session(jsonb, jsonb) TO administrator;
+GRANT EXECUTE ON FUNCTION api.list_session(jsonb, jsonb, integer, integer, jsonb) TO administrator;
 
 --------------------------------------------------------------------------------
 -- USER ------------------------------------------------------------------------
