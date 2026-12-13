@@ -140,6 +140,10 @@ $$ LANGUAGE plpgsql
  *   LKE = LIKE, IKE = ILIKE (value must include '%' wildcards),
  *   SIM = SIMILAR TO,
  *   PSX = POSIX ~, PSI = ~*, PSN = !~, PIN = !~*
+ *
+ * Code fields (typecode, statetypecode, classcode, entitycode): EQL, NEQ, ISN
+ * and INN are resolved to the id column when the view has it; every other
+ * operator, IN included, compares the code text of the view.
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.sql (
@@ -321,22 +325,28 @@ BEGIN
           CONTINUE;
         END IF;
 
-        IF vField = 'statetypecode' THEN
-          vField := 'statetype';
-          SELECT id INTO uId FROM db.state_type WHERE code = r.value;
-          vValue := quote_nullable(uId);
-        ELSIF vField = 'typecode' THEN
-          vField := 'type';
-          SELECT id INTO uId FROM db.type WHERE code = r.value;
-          vValue := quote_nullable(uId);
-        ELSIF vField = 'classcode' THEN
-          vField := 'class';
-          SELECT id INTO uId FROM db.class_tree WHERE code = r.value;
-          vValue := quote_nullable(uId);
-        ELSIF vField = 'entitycode' THEN
-          vField := 'entity';
-          SELECT id INTO uId FROM db.entity WHERE code = r.value;
-          vValue := quote_nullable(uId);
+        -- A code field is answered by its id column for equality and null tests
+        -- only. Every other operator compares the code text the view itself
+        -- returns: an id has no pattern to match and no order worth a range. A
+        -- view without the id column is filtered by the code text throughout.
+        IF vCompare IN ('EQL', 'NEQ', 'ISN', 'INN') THEN
+          IF vField = 'statetypecode' AND 'statetype' = ANY (arColumns) THEN
+            vField := 'statetype';
+            SELECT id INTO uId FROM db.state_type WHERE code = r.value;
+            vValue := quote_nullable(uId);
+          ELSIF vField = 'typecode' AND 'type' = ANY (arColumns) THEN
+            vField := 'type';
+            SELECT id INTO uId FROM db.type WHERE code = r.value;
+            vValue := quote_nullable(uId);
+          ELSIF vField = 'classcode' AND 'class' = ANY (arColumns) THEN
+            vField := 'class';
+            SELECT id INTO uId FROM db.class_tree WHERE code = r.value;
+            vValue := quote_nullable(uId);
+          ELSIF vField = 'entitycode' AND 'entity' = ANY (arColumns) THEN
+            vField := 'entity';
+            SELECT id INTO uId FROM db.entity WHERE code = r.value;
+            vValue := quote_nullable(uId);
+          END IF;
         END IF;
 
         IF vCompare IN ('AND', 'OR', 'XOR', 'NOT') THEN

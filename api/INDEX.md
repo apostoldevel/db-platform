@@ -96,7 +96,7 @@ Generates dynamic SQL SELECT from JSONB search criteria. Used by every `api.list
 [{"condition":"AND", "field":"name", "compare":"LKE", "value":"test%", "lstr":"(", "rstr":")"}]
 ```
 
-Compare operators: `EQL`, `NEQ`, `LSS`, `LEQ`, `GTR`, `GEQ`, `GIN`, `LKE`, `ISN`, `INN`, plus `IKE`, `SIM`, `PSX`, `PSI`, `PSN`, `PIN` and the bitwise `AND`, `OR`, `XOR`, `NOT`.
+Compare operators: `EQL`, `NEQ`, `LSS`, `LEQ`, `GTR`, `GEQ`, `GIN`, `LKE`, `ISN`, `INN`, plus `IKE`, `SIM`, `PSX`, `PSI`, `PSN`, `PIN` and the bitwise `AND`, `OR`, `XOR`, `NOT`. On the code fields (`typecode`, `statetypecode`, `classcode`, `entitycode`) `EQL`/`NEQ`/`ISN`/`INN` are resolved to the id column when the view has it; every other operator, `IN` included, compares the code text.
 
 `pFilter` is the object a caller passes for its own bounds (`{"<column>": "<value>"}` or `{"<column>": [<value>, ...]}`). Search and filter are built as two groups and joined as `WHERE (<search>) AND <filter>`, so no condition of the search, an `OR` included, reaches past the filter. The `lstr`/`rstr` brackets of a search must balance, otherwise `IncorrectValueInArray(..., 'balanced brackets')` is raised.
 
