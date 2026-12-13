@@ -851,8 +851,10 @@ CREATE OR REPLACE FUNCTION kernel.RecordCodeRequest (
   pKey text
 ) RETURNS void
 AS $$
-  SELECT NewEventLog('M', 5005, 'auth.delivery', pKey, 'Recipient code allowance used.', NULL, NULL);
-$$ LANGUAGE sql STRICT SET search_path = kernel, pg_temp;
+BEGIN
+  PERFORM NewEventLog('M', 5005, 'auth.delivery', pKey, 'Recipient code allowance used.', NULL, NULL);
+END;
+$$ LANGUAGE plpgsql STRICT SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
 -- api.recovery_password -------------------------------------------------------
