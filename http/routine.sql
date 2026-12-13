@@ -145,7 +145,8 @@ $$ LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE
  *
  * A single scan of the jsonb text checks for candidate field names before walking the document.
  * A field name ends with a closing quote followed by a colon. Consume backslash escapes in pairs
- * so a quote inside a string value cannot act as that delimiter.
+ * so a quote inside a string value cannot act as that delimiter. Exact names must also start
+ * at an opening quote, which is never preceded by a backslash in serialized jsonb.
  */
 CREATE OR REPLACE FUNCTION http.mask_json (
   pJson         jsonb
@@ -157,7 +158,7 @@ BEGIN
   END IF;
 
   IF lower(pJson::text) !~ ('(' || http.credential_pattern() ||
-       $re$)([^"\\]|\\.)*":|"( |\\[trn])*(number|session)( |\\[trn])*":$re$) THEN
+       $re$)([^"\\]|\\.)*":|(?<!\\)"( |\\[trn])*(number|session)( |\\[trn])*":$re$) THEN
     RETURN pJson;
   END IF;
 

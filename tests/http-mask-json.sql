@@ -33,6 +33,7 @@ DO $$
 DECLARE
   payload jsonb := '{"ordinary":"keep"}';
   description text;
+  field text;
   document jsonb;
 BEGIN
   FOR depth IN 1..34 LOOP
@@ -43,6 +44,14 @@ BEGIN
     document := jsonb_build_object('description', description, 'payload', payload);
     IF http.mask_json(document) IS DISTINCT FROM document THEN
       RAISE EXCEPTION 'Expected the whole document to be preserved for description %', to_json(description);
+    END IF;
+  END LOOP;
+
+  FOREACH field IN ARRAY ARRAY['label"' || chr(9) || 'session', 'label"session',
+                               'label"' || chr(13) || 'NUMBER', 'label' || chr(92) || '"number'] LOOP
+    document := jsonb_build_object(field, 'item', 'payload', payload);
+    IF http.mask_json(document) IS DISTINCT FROM document THEN
+      RAISE EXCEPTION 'Expected the whole document to be preserved for field %', to_json(field);
     END IF;
   END LOOP;
 END;
