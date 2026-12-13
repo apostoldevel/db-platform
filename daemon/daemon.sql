@@ -827,7 +827,8 @@ BEGIN
   -- be enough: daemon.token asks it for the verifier. Refused here as well, so that
   -- no code is issued that the client could never redeem.
   IF coalesce(bPublicClient, false) AND pCodeChallenge IS NULL THEN
-    RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_request', 'message', 'PKCE is required for this client: missing parameter code_challenge.'));
+    RETURN json_build_object('error', json_build_object('code', 400, 'error', 'invalid_request', 'reason', 'pkce_required',
+                                                'message', 'PKCE is required for this client: missing parameter code_challenge.'));
   END IF;
 
   -- The consent gate needs its table. Without this check a database updated with
