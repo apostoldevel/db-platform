@@ -2,6 +2,7 @@
 \ir table.sql
 
 \ir seal.sql
+\ir s3-storage.sql
 
 \echo [M] call view.sql
 \ir view.sql

@@ -979,6 +979,49 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- Encode UTF-8 bytes for a SigV4 URI component.
+CREATE OR REPLACE FUNCTION FileS3Encode(pValue text)
+RETURNS text
+AS $$
+  SELECT coalesce(string_agg(CASE WHEN (b BETWEEN 65 AND 90 OR b BETWEEN 97 AND 122
+                                   OR b BETWEEN 48 AND 57 OR b IN (45, 46, 95, 126))
+                                  THEN chr(b) ELSE '%' || upper(lpad(to_hex(b), 2, '0')) END,
+                             '' ORDER BY i), '')
+    FROM (SELECT convert_to(pValue, 'UTF8') AS bytes) v
+    CROSS JOIN LATERAL generate_series(0, length(bytes) - 1) i
+    CROSS JOIN LATERAL (SELECT get_byte(bytes, i) AS b) c;
+$$ LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog, pg_temp;
+
+CREATE OR REPLACE FUNCTION FileS3Target(pEndpoint text, pPath text, pName text)
+RETURNS TABLE(host text, uri text, resource text)
+AS $$
+DECLARE
+  parts text[];
+  prefix text;
+BEGIN
+  parts := regexp_match(rtrim(pEndpoint, '/'),
+      '^(https?://)([A-Za-z0-9.-]+(?::[0-9]+)?|\[[0-9a-fA-F:]+\](?::[0-9]+)?)((?:/(?:%[a-fA-F0-9]{2}|[A-Za-z0-9._~!$&''()*+,;=:@-])+)*)$');
+  IF parts IS NULL OR pPath IS NULL OR pPath !~ '^/.*/$|^/$' OR nullif(pName, '') IS NULL
+     OR pName LIKE '%/%' THEN
+    RETURN;
+  END IF;
+  -- The endpoint is a URL. The file path and name are raw object key text.
+  SELECT convert_from(string_agg(CASE WHEN left(token[1], 1) = '%'
+                   THEN decode(substr(token[1], 2), 'hex') ELSE convert_to(token[1], 'UTF8') END,
+                   ''::bytea ORDER BY pos), 'UTF8') INTO prefix
+    FROM regexp_matches(parts[3], '%[a-fA-F0-9]{2}|[^%]+', 'g') WITH ORDINALITY AS segment(token, pos);
+  prefix := coalesce(prefix, '');
+  IF (prefix || pPath || pName) ~ '(^|/)\.{1,2}(/|$)|//' THEN RETURN; END IF;
+  host := lower(parts[2]);
+  uri := replace(FileS3Encode(prefix || pPath || pName), '%2F', '/');
+  resource := parts[1] || host || uri;
+  RETURN NEXT;
+EXCEPTION WHEN character_not_in_repertoire OR untranslatable_character THEN
+  RETURN;
+END;
+$$ LANGUAGE plpgsql IMMUTABLE SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- PutFileToS3 -----------------------------------------------------------------
 --------------------------------------------------------------------------------
 
@@ -1003,93 +1046,73 @@ CREATE OR REPLACE FUNCTION PutFileToS3 (
 ) RETURNS           uuid
 AS $$
 DECLARE
-  r                 record;
   f                 record;
-
-  currentDate       timestamp;
-
+  target            record;
+  prepared          db.file_prepared%ROWTYPE;
+  currentDate       timestamp := clock_timestamp() AT TIME ZONE 'UTC';
   vEndpoint         text;
   vAccessKey        text;
   vSecretKey        text;
-
-  vURI              text;
-  vRoot             text;
   vDate             text;
-  vHost             text;
   vHash             text;
-  vMethod           text;
-  vAuthorization    text;
   vCanonicalHeaders text;
   vSignedHeaders    text;
   vSignature        text;
-
-  content           bytea;
   headers           jsonb;
+  queueHeaders      jsonb;
+  content           bytea;
+  job               uuid;
 BEGIN
-  SELECT type, root, path, name, data, mime, hash INTO f FROM db.file WHERE id = pId;
-
-  IF NOT FOUND THEN
-	RETURN null;
+  SELECT type, root, path, name, data, mime INTO f FROM db.file WHERE id = pId FOR SHARE;
+  IF NOT FOUND OR f.type NOT IN ('-', 'l') OR CheckFileAccess(pId, B'100') IS NOT TRUE THEN
+    RETURN NULL;
   END IF;
-
-  IF f.type = 'd' OR f.type = 's' THEN
-	RETURN null;
-  END IF;
-
-  SELECT name INTO vRoot FROM db.file WHERE id = f.root;
-
-  currentDate := current_timestamp AT TIME ZONE 'UTC';
-
-  pRegion := coalesce(pRegion, RegGetValueString('CURRENT_CONFIG', 'CONFIG\S3', 'Region', current_userid()));
-
-  vEndpoint := RegGetValueString('CURRENT_CONFIG', 'CONFIG\S3', 'Endpoint', current_userid());
-  vAccessKey := RegGetValueString('CURRENT_CONFIG', 'CONFIG\S3', 'AccessKey', current_userid());
-  vSecretKey := RegGetValueString('CURRENT_CONFIG', 'CONFIG\S3', 'SecretKey', current_userid());
-
-  vMethod := 'PUT';
-  vURI := f.path || f.name;
-  vDate := to_char(currentDate, 'YYYYMMDD"T"HH24MISS"Z"');
-  vHost := get_hostname_from_uri(vEndpoint);
-  vHash := f.hash;
-
-  IF f.type = '-' THEN
-    content := f.data;
-    vHash := coalesce(vHash, encode(digest(f.data, 'sha256'), 'hex'));
-  END IF;
-
-  headers := jsonb_build_object('Content-Type', coalesce(f.mime, 'image/png'), 'host', vHost, 'x-amz-content-sha256', vHash, 'x-amz-date', vDate, 'x-amz-storage-class', 'STANDARD');
-
-  IF vRoot = 'public' THEN
-    headers := headers || jsonb_build_object('x-amz-acl', 'public-read');
-  END IF;
-
-  FOR r IN SELECT * FROM jsonb_each_text(headers) ORDER BY key
-  LOOP
-    vCanonicalHeaders := coalesce(vCanonicalHeaders, '') || lower(r.key) || ':' || Trim(r.value) || E'\n';
-  END LOOP;
-
-  FOR r IN SELECT * FROM jsonb_each_text(headers) ORDER BY key
-  LOOP
-    IF vSignedHeaders IS NULL THEN
-      vSignedHeaders := lower(r.key);
-	ELSE
-      vSignedHeaders := vSignedHeaders || ';' || lower(r.key);
-	END IF;
-  END LOOP;
 
   IF f.type = 'l' THEN
-    headers := headers || jsonb_build_object('x-attache-file', convert_from(f.data, 'utf8'));
+    SELECT * INTO prepared FROM db.file_prepared WHERE file = pId;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    vHash := prepared.sha256;
+  ELSE
+    content := coalesce(f.data, ''::bytea);
+    vHash := encode(sha256(content), 'hex');
   END IF;
 
-  headers := headers - 'host';
+  vEndpoint := RegGetValueString('CURRENT_CONFIG', 'CONFIG\S3', 'Endpoint');
+  SELECT * INTO target FROM FileS3Target(vEndpoint, f.path, f.name);
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  pRegion := coalesce(pRegion, RegGetValueString('CURRENT_CONFIG', 'CONFIG\S3', 'Region'));
+  vAccessKey := RegGetValueString('CURRENT_CONFIG', 'CONFIG\S3', 'AccessKey');
+  vSecretKey := RegGetValueString('CURRENT_CONFIG', 'CONFIG\S3', 'SecretKey');
+  IF pRegion IS NULL OR pRegion !~ '^[a-z0-9-]+$' OR nullif(vAccessKey, '') IS NULL
+     OR nullif(vSecretKey, '') IS NULL OR f.mime ~ '[[:cntrl:]]' THEN
+    RETURN NULL;
+  END IF;
 
-  vSignature := generate_aws_signature(vMethod, vURI, null, vCanonicalHeaders, vSignedHeaders, vHash, vSecretKey, pRegion, currentDate);
-
-  vAuthorization := format('AWS4-HMAC-SHA256 Credential=%s/%s/%s/s3/aws4_request, SignedHeaders=%s, Signature=%s', vAccessKey, to_char(currentDate, 'YYYYMMDD'), pRegion, vSignedHeaders, vSignature);
-
-  headers := headers || jsonb_build_object('Authorization', vAuthorization);
-
-  RETURN http.fetch(vEndpoint || vURI, vMethod, headers, content, pDone, pFail, vHost, pRegion, 'put', pMessage, pType, jsonb_build_object('id', pId, 'endpoint', vEndpoint, 'region', pRegion));
+  vDate := to_char(currentDate, 'YYYYMMDD"T"HH24MISS"Z"');
+  headers := jsonb_build_object('content-type', regexp_replace(trim(coalesce(f.mime, 'image/png')), ' +', ' ', 'g'),
+                                'host', target.host, 'x-amz-content-sha256', vHash,
+                                'x-amz-date', vDate, 'x-amz-storage-class', 'STANDARD');
+  IF EXISTS (SELECT FROM db.file WHERE id = f.root AND parent IS NULL AND name = 'public') THEN
+    headers := headers || jsonb_build_object('x-amz-acl', 'public-read');
+  END IF;
+  SELECT string_agg(key || ':' || value || E'\n', '' ORDER BY key COLLATE "C"),
+         string_agg(key, ';' ORDER BY key COLLATE "C")
+    INTO vCanonicalHeaders, vSignedHeaders FROM jsonb_each_text(headers);
+  vSignature := generate_aws_signature('PUT', target.uri, NULL, vCanonicalHeaders, vSignedHeaders,
+                                       vHash, vSecretKey, pRegion, currentDate);
+  headers := headers || jsonb_build_object('Authorization',
+    format('AWS4-HMAC-SHA256 Credential=%s/%s/%s/s3/aws4_request, SignedHeaders=%s, Signature=%s',
+           vAccessKey, to_char(currentDate, 'YYYYMMDD'), pRegion, vSignedHeaders, vSignature));
+  queueHeaders := headers;
+  IF f.type = 'l' THEN
+    queueHeaders := headers || jsonb_build_object('x-attache-file', '1');
+  END IF;
+  job := http.fetch(target.resource, 'PUT', queueHeaders, content, pDone, pFail, target.host,
+                    pRegion, 'put', pMessage, pType,
+                    jsonb_build_object('id', pId, 'endpoint', vEndpoint, 'region', pRegion));
+  INSERT INTO db.file_s3_attachment(request, file, relative_path, region, resource, headers, sha256)
+    VALUES (job, pId, prepared.relative_path, pRegion, target.resource, headers, vHash);
+  RETURN job;
 END
 $$ LANGUAGE plpgsql
    SECURITY DEFINER

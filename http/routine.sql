@@ -914,3 +914,18 @@ END;
 $$ LANGUAGE plpgsql
   SECURITY DEFINER
   SET search_path = http, pg_temp;
+
+CREATE OR REPLACE FUNCTION http.get_s3_attachment(pRequest uuid)
+RETURNS TABLE(relative_path text, resource text, headers jsonb, sha256 text)
+AS $$
+BEGIN
+  RETURN QUERY
+  SELECT a.relative_path, a.resource, a.headers, a.sha256 FROM db.file_s3_attachment a
+    JOIN http.request r ON r.id = a.request
+   WHERE a.request = pRequest AND a.relative_path IS NOT NULL AND r.state = 1 AND r.method = 'PUT'
+     AND session_user IN ('apibot', 'kernel');
+END;
+$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
+
+REVOKE ALL ON FUNCTION http.get_s3_attachment(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION http.get_s3_attachment(uuid) TO apibot;

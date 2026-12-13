@@ -333,3 +333,88 @@ END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;
+
+-- PGFile completion callback: the helper supplies its actual output name and digest.
+CREATE OR REPLACE FUNCTION api.confirm_file_prepared(
+  pId uuid, pActualPath text, pSize bigint, pHash text, pMime text
+) RETURNS void
+AS $$
+DECLARE
+  vPath text;
+  vRoot text;
+BEGIN
+  IF session_user NOT IN ('apibot', 'kernel') THEN
+    RAISE insufficient_privilege;
+  END IF;
+
+  SELECT path || name INTO vPath FROM db.file WHERE id = pId AND type = 'l' FOR UPDATE;
+  -- PGFile reports an absolute path to its completion callback. A helper may
+  -- also report the actual path relative to its configured storage root.
+  IF left(pActualPath, 1) = '/' THEN
+    vRoot := kernel.RegGetValueString('CURRENT_CONFIG', 'CONFIG\File', 'PGFileRoot');
+    IF vRoot IS NULL OR left(vRoot, 1) <> '/' OR pActualPath IS DISTINCT FROM rtrim(vRoot, '/') || vPath THEN
+      RAISE EXCEPTION 'File preparation path does not match the configured root';
+    END IF;
+  ELSIF pActualPath IS DISTINCT FROM substr(vPath, 2) THEN
+    RAISE EXCEPTION 'File preparation path does not match the file';
+  END IF;
+  IF vPath IS NULL OR vPath !~ '^/[^/]' OR vPath ~ '(^|/)[.]{1,2}(/|$)|//|/$'
+     OR pHash IS NULL OR pHash !~ '^[0-9a-f]{64}$' THEN
+    RAISE EXCEPTION 'Invalid file preparation';
+  END IF;
+  INSERT INTO db.file_prepared(file, relative_path, sha256)
+    VALUES (pId, substr(vPath, 2), pHash)
+    ON CONFLICT (file) DO UPDATE
+    SET relative_path = excluded.relative_path, sha256 = excluded.sha256;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
+
+REVOKE ALL ON FUNCTION api.confirm_file_prepared(uuid,text,bigint,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION api.confirm_file_prepared(uuid,text,bigint,text,text) TO apibot;
+
+CREATE OR REPLACE FUNCTION api.get_file_s3_url(pId uuid, pExpires integer DEFAULT 300)
+RETURNS text
+AS $$
+DECLARE
+  f record;
+  target record;
+  vEndpoint text;
+  vRegion text;
+  vAccessKey text;
+  vSecretKey text;
+  vTime timestamp := statement_timestamp() AT TIME ZONE 'UTC';
+  vScope text;
+  vQuery text;
+BEGIN
+  SELECT path, name, data INTO f FROM db.file WHERE id = pId AND type = 's';
+  IF NOT FOUND OR CheckFileAccess(pId, B'100') IS NOT TRUE THEN
+    RETURN NULL;
+  END IF;
+  IF pExpires IS NULL OR pExpires NOT BETWEEN 1 AND 604800 THEN
+    RAISE EXCEPTION 'Invalid S3 URL lifetime' USING ERRCODE = '22023';
+  END IF;
+
+  vEndpoint := RegGetValueString('CURRENT_CONFIG', 'CONFIG\S3', 'Endpoint');
+  IF f.data IS DISTINCT FROM convert_to(vEndpoint, 'UTF8') THEN
+    RETURN NULL;
+  END IF;
+  SELECT * INTO target FROM FileS3Target(vEndpoint, f.path, f.name);
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  SELECT o.region INTO vRegion FROM db.file_s3_object o
+   WHERE o.resource_hash = sha256(convert_to(target.resource, 'UTF8'))
+     AND o.resource = target.resource AND o.file = pId;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  vAccessKey := RegGetValueString('CURRENT_CONFIG', 'CONFIG\S3', 'AccessKey');
+  vSecretKey := RegGetValueString('CURRENT_CONFIG', 'CONFIG\S3', 'SecretKey');
+  IF nullif(vRegion, '') IS NULL OR nullif(vAccessKey, '') IS NULL OR nullif(vSecretKey, '') IS NULL THEN
+    RETURN NULL;
+  END IF;
+  vScope := to_char(vTime, 'YYYYMMDD') || '/' || vRegion || '/s3/aws4_request';
+  vQuery := 'X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=' || FileS3Encode(vAccessKey || '/' || vScope)
+         || '&X-Amz-Date=' || to_char(vTime, 'YYYYMMDD"T"HH24MISS"Z"')
+         || '&X-Amz-Expires=' || pExpires || '&X-Amz-SignedHeaders=host';
+  RETURN target.resource || '?' || vQuery || '&X-Amz-Signature=' ||
+    generate_aws_signature('GET', target.uri, vQuery, 'host:' || target.host || E'\n', 'host',
+                           'UNSIGNED-PAYLOAD', vSecretKey, vRegion, vTime);
+END;
+$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = kernel, pg_temp;

@@ -108,12 +108,24 @@ Hierarchical file system abstraction layer. Supports documents, directories, sym
 
 S3 config read from registry: `CONFIG\S3` keys: `Region`, `Endpoint`, `AccessKey`, `SecretKey`.
 
-## Functions (api schema) — 7
+For a disk upload, set the PGFile completion callback to `api.confirm_file_prepared`.
+The helper supplies the file id, output path, size, SHA-256 and MIME type. For
+absolute output paths set `CONFIG\File` value `PGFileRoot` to the absolute
+storage directory used by PGFile and PGFetch. The callback also accepts the
+actual path relative to that root. PGFetch calls `http.get_s3_attachment(id)`
+as the helper role to read the open job's path, destination, headers and digest.
+A successful helper response records the file id, object URL and signing region.
+GET uses that record after checking read access, including after the queue is pruned.
+Storage entries without a confirmed object mapping return NULL.
+
+## Functions (api schema) — 9
 
 | Function | Returns | Purpose |
 |----------|---------|---------|
 | `api.set_file(pId, pType, pMask, ..., pPath, ...)` | `SETOF api.file` | Create/update file, handles path→root mapping, decodes base64 data; an existing file needs the `w` bit (`AccessDenied` otherwise, since 1.2.24); `pOwner` naming anyone but the session's user (new file) or the file's current owner (existing file) needs the kernel, an administrator or the bot `apibot` (`IsAdminOrBot`, since 1.2.39) (`AccessDenied` otherwise, since 1.2.36); `ReadOnlyError` for a read-only account that is not apibot (since 1.2.44; a read-only administrator too since 1.2.50, `CanPassReadOnly`) |
 | `api.get_file(pId)` | `SETOF api.file_data` | Get file with base64-encoded content; empty set when not readable by the current session (`CheckFileAccess`) |
+| `api.confirm_file_prepared(pId, pActualPath, pSize, pHash, pMime)` | `void` | Record PGFile's completed local write for a link file |
+| `api.get_file_s3_url(pId, pExpires DEFAULT 300)` | `text` | Sign a GET for a readable storage file, with a lifetime of 1 through 604800 seconds |
 | `api.get_file_id(pName, pPath)` | `uuid` | Resolve file ID by name + path |
 | `api.decode_file_access(pId, pUserId)` | `record (r, w, x)` | Effective access verdict; contract for FileServer's disk-cache path (since 1.2.22) |
 | `api.delete_file(pId)` | `boolean` | Delete file; `false` when there is none, `AccessDenied` without the `w` bit (since 1.2.24); `ReadOnlyError` for a read-only account that is not apibot (since 1.2.44; a read-only administrator too since 1.2.50, `CanPassReadOnly`) |
