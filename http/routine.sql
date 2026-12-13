@@ -114,7 +114,7 @@ BEGIN
     RETURN coalesce((
       SELECT jsonb_object_agg(e.key,
                CASE WHEN http.is_credential_name(e.key, false)
-                      OR (lower(btrim(e.key)) = 'number' AND jsonb_typeof(e.value) = 'string'
+                      OR (lower(btrim(e.key, E' \t\r\n')) = 'number' AND jsonb_typeof(e.value) = 'string'
                           AND (e.value #>> '{}') ~ '^[0-9][0-9 -]{11,21}[0-9]$')
                     THEN to_jsonb('***'::text)
                     ELSE http.mask_json_level(e.value, pLevel + 1) END)
@@ -156,7 +156,7 @@ BEGIN
     RETURN pJson;
   END IF;
 
-  IF lower(pJson::text) !~ (http.credential_pattern() || '|" *number *"|" *session *"') THEN
+  IF lower(pJson::text) !~ (http.credential_pattern() || $re$|"( |\\[trn])*(number|session)( |\\[trn])*"$re$) THEN
     RETURN pJson;
   END IF;
 
