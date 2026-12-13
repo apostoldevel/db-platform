@@ -778,3 +778,11 @@ SELECT RegisterError('ERR-400-100', 400, 'E', 'system', 'de', 'Hoppla, etwas ist
 SELECT RegisterError('ERR-400-100', 400, 'E', 'system', 'fr', 'Oups, quelque chose s''est mal passé. Nos ingénieurs travaillent déjà à la résolution du problème', 'Une erreur interne inattendue s''est produite qui ne correspond à aucune catégorie d''erreur spécifique.', 'Réessayez l''opération. Si l''erreur persiste, consultez les journaux du serveur et signalez le problème à l''équipe de développement.');
 SELECT RegisterError('ERR-400-100', 400, 'E', 'system', 'it', 'Ops, qualcosa è andato storto. I nostri ingegneri stanno già lavorando alla risoluzione del problema', 'Si è verificato un errore interno imprevisto che non rientra in nessuna categoria di errore specifica.', 'Riprovare l''operazione. Se l''errore persiste, controllare i log del server e segnalare il problema al team di sviluppo.');
 SELECT RegisterError('ERR-400-100', 400, 'E', 'system', 'es', 'Vaya, algo salió mal. Nuestros ingenieros ya están trabajando en la solución del problema', 'Ocurrió un error interno inesperado que no encaja en ninguna categoría de error específica.', 'Reintente la operación. Si el error persiste, revise los registros del servidor y reporte el problema al equipo de desarrollo.');
+
+-- Recipient code allowance
+SELECT RegisterError('ERR-429-364', 429, 'E', 'auth', 'en', 'Too many code requests. Try again later.');
+SELECT RegisterError('ERR-429-364', 429, 'E', 'auth', 'ru', 'Слишком много запросов кода. Повторите попытку позже.');
+SELECT RegisterError('ERR-429-364', 429, 'E', 'auth', 'de', 'Zu viele Codeanfragen. Bitte versuchen Sie es später erneut.');
+SELECT RegisterError('ERR-429-364', 429, 'E', 'auth', 'fr', 'Trop de demandes de code. Réessayez plus tard.');
+SELECT RegisterError('ERR-429-364', 429, 'E', 'auth', 'it', 'Troppe richieste di codice. Riprova più tardi.');
+SELECT RegisterError('ERR-429-364', 429, 'E', 'auth', 'es', 'Demasiadas solicitudes de código. Inténtelo de nuevo más tarde.');

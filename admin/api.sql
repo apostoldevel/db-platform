@@ -813,6 +813,47 @@ $$ LANGUAGE plpgsql
    SECURITY DEFINER
    SET search_path = kernel, public, pg_temp;
 
+/**
+ * @brief Serialize code issuance for a normalized recipient and check the rolling allowance.
+ * @return {text} Event key to record when a registration ticket is issued or recovery is requested.
+ */
+CREATE OR REPLACE FUNCTION kernel.LockCodeRecipient (
+  pAddress text,
+  pPhone   boolean
+) RETURNS text
+AS $$
+DECLARE
+  vRecipient text;
+  vKey       text;
+  nLimit     integer;
+  dtCutoff   timestamptz;
+BEGIN
+  vRecipient := CASE WHEN pPhone THEN 'phone:' || TrimPhone(pAddress)
+                     ELSE 'mail:' || lower(btrim(pAddress)) END;
+  vKey := encode(hmac(vRecipient, GetSecretKey(), 'sha256'), 'hex');
+  PERFORM pg_advisory_xact_lock(hashtextextended('auth.delivery:' || vKey, 0));
+  dtCutoff := clock_timestamp() - interval '1 hour';
+  nLimit := RegGetValueInteger('CURRENT_CONFIG', 'CONFIG\CurrentProject\Ticket', 'RecipientHourlyLimit', null);
+  IF nLimit IS NULL OR nLimit < 1 THEN
+    nLimit := 5;
+  END IF;
+
+  IF EXISTS (SELECT FROM db.log WHERE scope = 'auth.delivery' AND event = vKey
+               AND datetime > dtCutoff OFFSET nLimit - 1) THEN
+    RAISE EXCEPTION 'ERR-429-364: %', GetErrorCatalogMessage('ERR-429-364');
+  END IF;
+  RETURN vKey;
+END;
+$$ LANGUAGE plpgsql STRICT SET search_path = kernel, public, pg_temp;
+
+/** @brief Record a code request in the current transaction. */
+CREATE OR REPLACE FUNCTION kernel.RecordCodeRequest (
+  pKey text
+) RETURNS void
+AS $$
+  SELECT NewEventLog('M', 5005, 'auth.delivery', pKey, 'Recipient code allowance used.', NULL, NULL);
+$$ LANGUAGE sql STRICT SET search_path = kernel, pg_temp;
+
 --------------------------------------------------------------------------------
 -- api.recovery_password -------------------------------------------------------
 --------------------------------------------------------------------------------
@@ -831,12 +872,14 @@ CREATE OR REPLACE FUNCTION api.recovery_password (
 ) RETURNS           uuid
 AS $$
 DECLARE
+  vRecipientKey     text;
   uTicket           uuid;
   uUserId           uuid;
 
   vInitiator        text;
   vOAuthSecret      text;
 BEGIN
+  vRecipientKey := LockCodeRecipient(pIdentifier, strpos(pIdentifier, '@') = 0);
   IF NULLIF(StrPos(pIdentifier, '@'), 0) IS NOT NULL THEN
     SELECT id INTO uUserId FROM db.user WHERE email = pIdentifier AND type = 'U';
   
@@ -881,6 +924,9 @@ BEGIN
       END IF;
     END IF;
   END IF;
+
+  -- Opaque recovery responses use the same allowance as issued tickets.
+  PERFORM RecordCodeRequest(vRecipientKey);
 
   RETURN coalesce(uTicket, gen_random_uuid());
 END
@@ -986,9 +1032,11 @@ CREATE OR REPLACE FUNCTION api.registration_code_by_email (
 ) RETURNS           uuid
 AS $$
 DECLARE
+  vRecipientKey     text;
   uTicket           uuid;
   vOAuthSecret      text;
 BEGIN
+  vRecipientKey := LockCodeRecipient(pEmail, false);
   IF IsUserRole(GetGroup('system'), session_userid()) THEN
     SELECT a.secret INTO vOAuthSecret FROM oauth2.audience a WHERE a.code = session_username();
     IF FOUND THEN
@@ -1004,6 +1052,10 @@ BEGIN
   -- RegistrationCodeByEmail, which projects override: whatever issued it, a
   -- ticket handed out by this door is V.
   UPDATE db.recovery_ticket SET type = 'V' WHERE ticket = uTicket;
+
+  IF uTicket IS NOT NULL THEN
+    PERFORM RecordCodeRequest(vRecipientKey);
+  END IF;
 
   RETURN coalesce(uTicket, gen_random_uuid());
 END
@@ -1028,6 +1080,7 @@ CREATE OR REPLACE FUNCTION api.registration_code_by_phone (
 ) RETURNS           uuid
 AS $$
 DECLARE
+  vRecipientKey     text;
   uTicket           uuid;
 
   nCount            int;
@@ -1035,6 +1088,7 @@ DECLARE
   vInitiator        text;
   vOAuthSecret      text;
 BEGIN
+  vRecipientKey := LockCodeRecipient(pPhone, true);
   vInitiator := encode(digest(pPhone, 'sha1'), 'hex');
 
   -- Serialize the resend decision and ticket replacement for this phone.
@@ -1087,6 +1141,7 @@ BEGIN
     -- A registration code, not a password reset: see api.registration_code_by_email.
     UPDATE db.recovery_ticket SET type = 'V', issued_expires = validToDate WHERE ticket = uTicket;
     IF FOUND THEN
+      PERFORM RecordCodeRequest(vRecipientKey);
       UPDATE db.recovery_ticket SET used = Now()
        WHERE initiator = vInitiator AND type = 'V' AND used IS NULL AND ticket <> uTicket;
     END IF;
