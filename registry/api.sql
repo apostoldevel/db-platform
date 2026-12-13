@@ -227,7 +227,8 @@ CREATE OR REPLACE FUNCTION api.registry_enum_value (
   value     variant
 )
 AS $$
-  SELECT R.id, pKey, pSubKey, R.vname, registry.get_reg_value(R.id) FROM RegEnumValue(RegOpenKey(pKey, pSubKey)) AS R;
+  SELECT R.id, pKey, pSubKey, R.vname, R.value
+    FROM registry.display_value AS R WHERE R.key = (SELECT RegOpenKey(pKey, pSubKey));
 $$ LANGUAGE SQL
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;
@@ -259,7 +260,8 @@ CREATE OR REPLACE FUNCTION api.registry_enum_value_ex (
   vboolean    boolean
 )
 AS $$
-  SELECT R.id, pKey, pSubKey, R.vname, R.vtype, R.vinteger, R.vnumeric, R.vdatetime, R.vstring, R.vboolean FROM RegEnumValueEx(RegOpenKey(pKey, pSubKey)) AS R;
+  SELECT R.id, pKey, pSubKey, R.vname, (R.value).*
+    FROM registry.display_value AS R WHERE R.key = (SELECT RegOpenKey(pKey, pSubKey));
 $$ LANGUAGE SQL
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;
@@ -289,6 +291,8 @@ CREATE OR REPLACE FUNCTION api.registry_write (
 AS $$
 DECLARE
   vData       Variant;
+  uTarget     uuid;
+  rValue      registry.value%ROWTYPE;
 BEGIN
   vData.vType := pType;
 
@@ -300,7 +304,25 @@ BEGIN
   WHEN 4 THEN vData.vBoolean := pData;
   END CASE;
 
-  RETURN RegSetValue(coalesce(pId, RegCreateKey(pKey, pSubKey)), pValueName, vData);
+  uTarget := coalesce(pId, RegCreateKey(pKey, pSubKey));
+  IF vData.vString = registry.value_mask() THEN
+    SELECT * INTO rValue FROM registry.value WHERE id = uTarget FOR UPDATE;
+    IF NOT FOUND THEN
+      SELECT * INTO rValue FROM registry.value
+       WHERE key = uTarget AND vname = coalesce(pValueName, 'default') FOR UPDATE;
+    END IF;
+
+    IF rValue.sensitive THEN
+      IF rValue.id = uTarget AND pValueName IS NOT NULL AND pValueName <> rValue.vname THEN
+        UPDATE registry.value SET vname = pValueName WHERE id = rValue.id;
+      END IF;
+      RETURN rValue.id;
+    ELSIF registry.sensitive_name(pValueName) THEN
+      RAISE EXCEPTION 'A new sensitive value requires a text value';
+    END IF;
+  END IF;
+
+  RETURN RegSetValue(uTarget, pValueName, vData);
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
@@ -323,10 +345,9 @@ CREATE OR REPLACE FUNCTION api.registry_read (
   pValueName    text
 ) RETURNS       Variant
 AS $$
-BEGIN
-  RETURN RegGetValue(RegOpenKey(pKey, pSubKey), pValueName);
-END;
-$$ LANGUAGE plpgsql
+  SELECT value
+    FROM registry.display_value WHERE key = (SELECT RegOpenKey(pKey, pSubKey)) AND vname = pValueName
+$$ LANGUAGE SQL
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;
 

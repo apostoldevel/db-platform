@@ -812,6 +812,18 @@ $$ LANGUAGE plpgsql
 --------------------------------------------------------------------------------
 
 --------------------------------------------------------------------------------
+-- Display values retain their typed shape for registry clients.
+CREATE OR REPLACE FUNCTION registry.value_mask() RETURNS text
+AS $$ SELECT '********'::text $$ LANGUAGE SQL IMMUTABLE;
+
+CREATE OR REPLACE VIEW registry.display_value AS
+  SELECT id, key, vname,
+         ROW(vtype, vinteger, vnumeric, vdatetime,
+             CASE WHEN sensitive AND vstring IS NOT NULL THEN registry.value_mask() ELSE vstring END,
+             vboolean)::Variant AS value
+    FROM registry.value
+   WHERE session_user <> 'apibot' OR (SELECT kernel.current_session()) IS NOT NULL;
+
 -- registry.registry -----------------------------------------------------------
 --------------------------------------------------------------------------------
 
@@ -822,8 +834,8 @@ AS
   SELECT coalesce(v.id, k.id), k.root,
          CASE r.key WHEN 'kernel' THEN 'CURRENT_CONFIG' ELSE 'CURRENT_USER' END,
          k.parent, k.id, k.key, k.level,
-         v.vname, registry.get_reg_value(v.id)
-    FROM registry.key k  LEFT JOIN registry.value v ON k.id = v.key
+         v.vname, v.value
+    FROM registry.key k  LEFT JOIN registry.display_value v ON k.id = v.key
                         INNER JOIN registry.key   r ON k.root = r.id;
 
 --------------------------------------------------------------------------------
@@ -837,8 +849,8 @@ AS
   SELECT coalesce(v.id, k.id), k.root,
          CASE r.key WHEN 'kernel' THEN 'CURRENT_CONFIG' ELSE 'CURRENT_USER' END,
          k.parent, k.id, k.key, k.level,
-         v.vname, v.vtype, v.vinteger, v.vnumeric, v.vdatetime, v.vstring, v.vboolean
-    FROM registry.key k  LEFT JOIN registry.value v ON v.key = k.id
+         v.vname, (v.value).*
+    FROM registry.key k  LEFT JOIN registry.display_value v ON v.key = k.id
                         INNER JOIN registry.key   r ON r.id = k.root;
 
 --------------------------------------------------------------------------------
@@ -860,8 +872,8 @@ AS
   SELECT v.id, k.root,
          CASE r.key WHEN 'kernel' THEN 'CURRENT_CONFIG' ELSE 'CURRENT_USER' END,
          k.id, k.key,
-         v.vname, registry.get_reg_value(v.id)
-    FROM registry.value v, LATERAL (SELECT * FROM registry.key WHERE id = v.key) k,
+         v.vname, v.value
+    FROM registry.display_value v, LATERAL (SELECT * FROM registry.key WHERE id = v.key) k,
                            LATERAL (SELECT * FROM registry.key WHERE id = k.root) r;
 
 --------------------------------------------------------------------------------
@@ -875,8 +887,8 @@ AS
   SELECT v.id, k.root,
          CASE r.key WHEN 'kernel' THEN 'CURRENT_CONFIG' ELSE 'CURRENT_USER' END,
          k.id, k.key,
-         v.vname, v.vtype, v.vinteger, v.vnumeric, v.vdatetime, v.vstring, v.vboolean
-    FROM registry.value v, LATERAL (SELECT * FROM registry.key WHERE id = v.key) k,
+         v.vname, (v.value).*
+    FROM registry.display_value v, LATERAL (SELECT * FROM registry.key WHERE id = v.key) k,
                            LATERAL (SELECT * FROM registry.key WHERE id = k.root) r;
 
 --------------------------------------------------------------------------------

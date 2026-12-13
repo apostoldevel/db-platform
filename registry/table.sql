@@ -59,3 +59,5 @@ CREATE INDEX ON registry.value (key);
 CREATE INDEX ON registry.value (vname);
 
 CREATE UNIQUE INDEX ON registry.value (key, vname);
+
+\ir value-display.sql
