@@ -75,7 +75,7 @@ def run(db):
                    file_id, "/files" + path + name, len(payload), digest, "application/octet-stream")
             as_user(owner)
 
-        job = scalar("SELECT PutFileToS3(%s)", file_id)
+        job = scalar("SELECT PutFileToS3(%s, pDone => 'api.file_s3_done')", file_id)
         assert job
         identity("kernel")
         resource, headers, body = db.execute(
@@ -96,20 +96,44 @@ def run(db):
             body = payload
         with urlopen(Request(resource, data=body, headers=headers, method="PUT"), timeout=10) as response:
             assert response.status == 200
-        identity("kernel")
-        db.execute("UPDATE db.file SET type='s',data=%s WHERE id=%s", (endpoint.encode(), file_id))
-        as_user(owner)
-        assert scalar("SELECT api.get_file_s3_url(%s)", file_id) is None
-        # A queue outcome and a successful storage write are separate facts.
-        with db.transaction(force_rollback=True):
-            scalar("SELECT http.create_response(%s,200,'OK','{}'::jsonb)", job)
-            assert scalar("SELECT api.get_file_s3_url(%s)", file_id) is None
+        def stored_file():
+            identity("kernel")
+            return db.execute("SELECT type, data FROM db.file WHERE id=%s", (file_id,)).fetchone()
+
+        original = stored_file()
         identity("apibot")
+        scalar("SELECT api.file_s3_done(%s)", job)
+        assert stored_file() == original
         with db.transaction(force_rollback=True):
+            identity("admin")
+            scalar("SELECT http.create_response(%s,200,'OK','{}'::jsonb)", job)
+            identity("apibot")
+            scalar("SELECT api.file_s3_done(%s)", job)
+            assert stored_file() == original
+        with db.transaction(force_rollback=True):
+            identity("apibot")
             scalar("SELECT http.create_response(%s,403,'Forbidden','{}'::jsonb)", job)
-            as_user(owner)
-            assert scalar("SELECT api.get_file_s3_url(%s)", file_id) is None
-        scalar("SELECT http.create_response(%s,200,'OK','{}'::jsonb)", job)
+            scalar("SELECT api.file_s3_done(%s)", job)
+            assert stored_file() == original
+        with db.transaction(force_rollback=True):
+            identity("kernel")
+            new_data = b"changed" if kind == "-" else b"https://source.invalid/new"
+            db.execute("UPDATE db.file SET data=%s WHERE id=%s", (new_data, file_id))
+            identity("apibot")
+            scalar("SELECT http.create_response(%s,200,'OK','{}'::jsonb)", job)
+            scalar("SELECT api.file_s3_done(%s)", job)
+            assert stored_file() == (kind, new_data)
+        identity("apibot")
+        if kind == "-":
+            scalar("SELECT http.create_response(%s,200,'OK','{}'::jsonb)", job)
+            scalar("SELECT api.file_s3_done(%s)", job)
+        else:
+            scalar("SELECT api.file_s3_done(%s) FROM "
+                   "http.try_create_response(%s,200,'OK','{}'::jsonb) AS t(ok) WHERE t.ok", job, job)
+        assert stored_file() == ("s", endpoint.encode())
+        identity("apibot")
+        scalar("SELECT api.file_s3_done(%s)", job)
+        assert stored_file() == ("s", endpoint.encode())
         assert not db.execute("SELECT * FROM http.get_s3_attachment(%s)", (job,)).fetchall()
         identity("kernel")
         db.execute("DELETE FROM http.request WHERE id=%s", (job,))

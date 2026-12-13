@@ -118,13 +118,14 @@ A successful helper response records the file id, object URL and signing region.
 GET uses that record after checking read access, including after the queue is pruned.
 Storage entries without a confirmed object mapping return NULL.
 
-## Functions (api schema) — 9
+## Functions (api schema) — 10
 
 | Function | Returns | Purpose |
 |----------|---------|---------|
 | `api.set_file(pId, pType, pMask, ..., pPath, ...)` | `SETOF api.file` | Create/update file, handles path→root mapping, decodes base64 data; an existing file needs the `w` bit (`AccessDenied` otherwise, since 1.2.24); `pOwner` naming anyone but the session's user (new file) or the file's current owner (existing file) needs the kernel, an administrator or the bot `apibot` (`IsAdminOrBot`, since 1.2.39) (`AccessDenied` otherwise, since 1.2.36); `ReadOnlyError` for a read-only account that is not apibot (since 1.2.44; a read-only administrator too since 1.2.50, `CanPassReadOnly`) |
 | `api.get_file(pId)` | `SETOF api.file_data` | Get file with base64-encoded content; empty set when not readable by the current session (`CheckFileAccess`) |
 | `api.confirm_file_prepared(pId, pActualPath, pSize, pHash, pMime)` | `void` | Record PGFile's completed local write for a link file |
+| `api.file_s3_done(pRequest)` | `void` | PGFetch completion callback for `PutFileToS3`. Store the endpoint and mark the matching uploaded file as S3 storage after a confirmed PUT. |
 | `api.get_file_s3_url(pId, pExpires DEFAULT 300)` | `text` | Sign a GET for a readable storage file, with a lifetime of 1 through 604800 seconds |
 | `api.get_file_id(pName, pPath)` | `uuid` | Resolve file ID by name + path |
 | `api.decode_file_access(pId, pUserId)` | `record (r, w, x)` | Effective access verdict; contract for FileServer's disk-cache path (since 1.2.22) |

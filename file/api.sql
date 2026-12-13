@@ -372,6 +372,50 @@ $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
 REVOKE ALL ON FUNCTION api.confirm_file_prepared(uuid,text,bigint,text,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION api.confirm_file_prepared(uuid,text,bigint,text,text) TO apibot;
 
+-- PGFetch calls this after recording the response in the same transaction.
+CREATE OR REPLACE FUNCTION api.file_s3_done(pRequest uuid)
+RETURNS void
+AS $$
+DECLARE
+  upload record;
+  vEndpoint text;
+BEGIN
+  IF session_user NOT IN ('apibot', 'kernel') THEN
+    RAISE insufficient_privilege;
+  END IF;
+
+  SELECT a.file, a.relative_path, a.sha256, a.resource, r.data->>'endpoint' AS endpoint
+    INTO upload
+    FROM db.file_s3_attachment a
+    JOIN http.request r ON r.id = a.request
+    JOIN http.response h ON h.request = r.id
+    JOIN db.file_s3_object o ON o.resource_hash = sha256(convert_to(a.resource, 'UTF8'))
+                            AND o.resource = a.resource AND o.file = a.file AND o.region = a.region
+    JOIN db.file f ON f.id = a.file
+   WHERE a.request = pRequest AND r.method = 'PUT' AND r.state = 2
+     AND r.done = 'api.file_s3_done' AND h.status BETWEEN 200 AND 299
+     -- The response trigger wrote this object confirmation with this response.
+     AND o.xmin = h.xmin
+   FOR NO KEY UPDATE OF f;
+  IF NOT FOUND THEN RETURN; END IF;
+
+  vEndpoint := RegGetValueString('CURRENT_CONFIG', 'CONFIG\S3', 'Endpoint');
+  IF vEndpoint IS DISTINCT FROM upload.endpoint THEN RETURN; END IF;
+
+  UPDATE db.file f SET type = 's', data = convert_to(vEndpoint, 'UTF8')
+   WHERE f.id = upload.file AND NOT f.sealed
+     AND EXISTS (SELECT FROM FileS3Target(vEndpoint, f.path, f.name) t WHERE t.resource = upload.resource)
+     AND ((f.type = '-' AND upload.relative_path IS NULL
+           AND encode(sha256(coalesce(f.data, ''::bytea)), 'hex') = upload.sha256)
+       OR (f.type = 'l' AND EXISTS (
+             SELECT FROM db.file_prepared p WHERE p.file = f.id
+               AND p.relative_path = upload.relative_path AND p.sha256 = upload.sha256)));
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = kernel, pg_temp;
+
+REVOKE ALL ON FUNCTION api.file_s3_done(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION api.file_s3_done(uuid) TO apibot;
+
 CREATE OR REPLACE FUNCTION api.get_file_s3_url(pId uuid, pExpires integer DEFAULT 300)
 RETURNS text
 AS $$
