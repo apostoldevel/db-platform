@@ -143,9 +143,9 @@ $$ LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE
  * hidden whole. Which keys count — http.is_credential_name, body rule. One more case by the shape of the value, not of
  * the name: a `number` key that holds a card number (13–23 digits, blanks and dashes allowed).
  *
- * A document that names no credential and has no `number` or `session` key is not walked: one regular expression over its text
- * decides (the text may also match a value that merely contains the word — the walk then removes nothing). Large
- * bodies of partner integrations pass through without a recursion in plpgsql.
+ * A single scan of the jsonb text checks for candidate field names before walking the document.
+ * A field name ends with a closing quote followed by a colon. Consume backslash escapes in pairs
+ * so a quote inside a string value cannot act as that delimiter.
  */
 CREATE OR REPLACE FUNCTION http.mask_json (
   pJson         jsonb
@@ -156,7 +156,8 @@ BEGIN
     RETURN pJson;
   END IF;
 
-  IF lower(pJson::text) !~ (http.credential_pattern() || $re$|"( |\\[trn])*(number|session)( |\\[trn])*"$re$) THEN
+  IF lower(pJson::text) !~ ('(' || http.credential_pattern() ||
+       $re$)([^"\\]|\\.)*":|"( |\\[trn])*(number|session)( |\\[trn])*":$re$) THEN
     RETURN pJson;
   END IF;
 

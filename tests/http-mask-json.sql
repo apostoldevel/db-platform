@@ -16,9 +16,34 @@ BEGIN
     END LOOP;
   END LOOP;
 
+  field := 'X-Token' || chr(92) || '"suffix';
+  sample := jsonb_build_object(field, 'sample');
+  IF http.mask_json(sample) IS DISTINCT FROM jsonb_build_object(field, '***') THEN
+    RAISE EXCEPTION 'Expected the value of a field with an escaped suffix to be masked';
+  END IF;
+
   sample := jsonb_build_object(E'\tNumber\n', 'order-123', 'session_id', 'row-1', 'serial_number', '1234567890123');
   IF http.mask_json(sample) IS DISTINCT FROM sample THEN
     RAISE EXCEPTION 'Expected ordinary field values to be preserved';
   END IF;
+END;
+$$;
+
+DO $$
+DECLARE
+  payload jsonb := '{"ordinary":"keep"}';
+  description text;
+  document jsonb;
+BEGIN
+  FOR depth IN 1..34 LOOP
+    payload := jsonb_build_array(payload);
+  END LOOP;
+
+  FOREACH description IN ARRAY ARRAY['item', E'\tsession', E'number\r', 'token', '"password": "label"'] LOOP
+    document := jsonb_build_object('description', description, 'payload', payload);
+    IF http.mask_json(document) IS DISTINCT FROM document THEN
+      RAISE EXCEPTION 'Expected the whole document to be preserved for description %', to_json(description);
+    END IF;
+  END LOOP;
 END;
 $$;
