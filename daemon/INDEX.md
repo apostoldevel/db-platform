@@ -83,7 +83,7 @@ without one (`daemon.authorization_challenge`; `password`/`ticket` without `redi
 
 | Function | Returns | Purpose |
 |----------|---------|---------|
-| `daemon.unauthorized_fetch(pMethod, pPath, pPayload, pAgent, pHost)` | `SETOF json` | Unauthenticated API request |
+| `daemon.unauthorized_fetch(pMethod, pPath, pPayload, pAgent, pHost)` | `SETOF json` | Unauthenticated API request: runs as nobody — the session, user, client and access mode left on the connection are cleared before dispatch |
 | `daemon.authorized_fetch(pUsername, pPassword, pMethod, pPath, ...)` | `SETOF json` | API request with username/password |
 | `daemon.session_fetch(pSession, pSecret, pMethod, pPath, ...)` | `SETOF json` | API request with session code + secret |
 | `daemon.signed_fetch(pMethod, pPath, pJson, pSession, pNonce, pSignature, ...)` | `SETOF json` | HMAC-SHA256 signed request with nonce/time window validation |

@@ -236,6 +236,7 @@ BEGIN
     -- nothing a previous request left on the connection speaks for this one
     PERFORM SetCurrentSession(null);
     PERFORM SetCurrentUserId(null);
+    PERFORM SetAccessMode(true);
     IF SessionIn(pSession, pAgent, pHost) IS NULL THEN
       PERFORM AuthenticateError(GetErrorMessage());
     END IF;
@@ -2348,6 +2349,13 @@ $$ LANGUAGE plpgsql
 --------------------------------------------------------------------------------
 /**
  * @brief Execute an unauthenticated REST JSON API request (public endpoints only).
+ *
+ *        The request runs as nobody: the session, the user, the client and
+ *        the access mode a previous request left on the pool connection are
+ *        cleared before dispatch, so the access checks are on whatever the
+ *        previous request was. The access mode belongs to the identity
+ *        (Login and SessionIn set it for the user they enter) and is cleared
+ *        with it.
  * @param {text} pMethod - HTTP method (GET, POST, etc.)
  * @param {text} pPath - REST route path
  * @param {jsonb} pPayload - Request payload
@@ -2395,6 +2403,7 @@ BEGIN
   PERFORM SetCurrentSession(null);
   PERFORM SetCurrentUserId(null);
   PERFORM SetOAuth2ClientId(null);
+  PERFORM SetAccessMode(true);
 
   IF pPath = '/sign/in' OR pPath = '/authenticate' THEN
     pPayload := pPayload - 'agent';
@@ -2555,6 +2564,7 @@ BEGIN
   -- nothing a previous request left on the connection speaks for this one
   PERFORM SetCurrentSession(null);
   PERFORM SetCurrentUserId(null);
+  PERFORM SetAccessMode(true);
   IF NULLIF(pPath, '') IS NULL THEN
     PERFORM RouteIsEmpty();
   END IF;
@@ -2652,6 +2662,7 @@ BEGIN
   -- nothing a previous request left on the connection speaks for this one
   PERFORM SetCurrentSession(null);
   PERFORM SetCurrentUserId(null);
+  PERFORM SetAccessMode(true);
   IF NULLIF(pPath, '') IS NULL THEN
     PERFORM RouteIsEmpty();
   END IF;
@@ -2762,6 +2773,7 @@ BEGIN
   -- nothing a previous request left on the connection speaks for this one
   PERFORM SetCurrentSession(null);
   PERFORM SetCurrentUserId(null);
+  PERFORM SetAccessMode(true);
   IF NULLIF(pPath, '') IS NULL THEN
     PERFORM RouteIsEmpty();
   END IF;
