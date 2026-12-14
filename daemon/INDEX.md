@@ -107,7 +107,7 @@ One request is one transaction: `begin` → `call` × n → `end`. The verified 
 
 | Function | Returns | Purpose |
 |----------|---------|---------|
-| `daemon.observer(pPublisher, pSession, pIdentity, pData, pAgent, pHost)` | `json` | Event listener dispatcher; validates session, calls EventListener |
+| `daemon.observer(pPublisher, pSession, pIdentity, pData, pAgent, pHost)` | `json` | Event listener dispatcher; validates session, calls EventListener. A warm connection is reused only when it carries this session and its user; the access mode is set for that user on every event |
 | `daemon.init_listen()` | `void` | Initialize all listeners |
 
 ## File Manifest

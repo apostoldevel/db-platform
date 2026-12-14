@@ -232,7 +232,12 @@ BEGIN
   PERFORM SetClientHost(pHost);  -- a client request: see CheckIPTable
   SELECT userId INTO uUserId FROM db.session WHERE code = pSession;
 
-  IF NOT FOUND OR current_userid() IS DISTINCT FROM uUserId THEN
+  -- Warm only when the connection carries this very session and its user: a
+  -- user substitution (SubstituteUser) changes the user of a session in place,
+  -- so the user alone does not name the session the connection carries. Events
+  -- of several sessions of one user on one connection therefore take the full
+  -- SessionIn when the session changes.
+  IF NOT FOUND OR GetCurrentSession() IS DISTINCT FROM pSession OR current_userid() IS DISTINCT FROM uUserId THEN
     -- nothing a previous request left on the connection speaks for this one
     PERFORM SetCurrentSession(null);
     PERFORM SetCurrentUserId(null);
@@ -249,6 +254,11 @@ BEGIN
     -- kept receiving events and never got the 401 WebSocketAPI closes the
     -- socket on. The status checks are one indexed read — they run every time.
     PERFORM CheckSessionUser(uUserId, pHost);
+
+    -- The access mode is the one SessionIn sets for this user, from the user's
+    -- membership in the administrators as it is now, whatever mode the
+    -- connection held before. One indexed read, every time.
+    PERFORM SetAccessMode(NOT IsUserRole(GetGroup('administrator'), uUserId));
   END IF;
 
   vRequestSession := pSession;
