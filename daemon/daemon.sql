@@ -3,6 +3,58 @@
 --------------------------------------------------------------------------------
 
 --------------------------------------------------------------------------------
+-- FUNCTION WriteRequestError --------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Journals the error of a daemon entry under the identity of the request
+ *        that raised it, and leaves the connection without an identity.
+ *
+ *        Called from the WHEN others handler of a daemon entry. The handler runs
+ *        after its block is rolled back, and the rollback also undoes the session
+ *        settings the request set (current.session, current.user). What remains
+ *        is whatever the previous request served by the same pool connection
+ *        left there, and the db.log row would be signed with that user and
+ *        session. The identity is therefore set here from the session the
+ *        request itself entered, or cleared when it entered none (a refused
+ *        token, session, secret or signature), for the two rows only.
+ *
+ *        Afterwards the identity is cleared, and with it the client and the
+ *        access mode, which the rollback also put back to the previous
+ *        request's values: the access checks are on until a request enters a
+ *        session again. With the user cleared, no entry takes the connection
+ *        for warm (daemon.observer compares the user), and the next request
+ *        enters its session in full.
+ * @param {text} pSession - Session the request entered, or NULL
+ * @param {integer} pCode - Error code
+ * @param {text} pMessage - Error message
+ * @param {text} pContext - Error context (PG_EXCEPTION_CONTEXT)
+ * @return {void}
+ * @since 1.2.59
+ */
+CREATE OR REPLACE FUNCTION WriteRequestError (
+  pSession      text,
+  pCode         integer,
+  pMessage      text,
+  pContext      text
+) RETURNS       void
+AS $$
+BEGIN
+  PERFORM SetCurrentSession(pSession);
+  PERFORM SetCurrentUserId(null);    -- current_userid() resolves it from the session
+
+  PERFORM WriteToEventLog('E', pCode, 'exception', 'error', pMessage);
+  PERFORM WriteToEventLog('D', pCode, 'exception', 'context', pContext);
+
+  PERFORM SetCurrentSession(null);
+  PERFORM SetCurrentUserId(null);
+  PERFORM SetOAuth2ClientId(null);
+  PERFORM SetAccessMode(true);
+END;
+$$ LANGUAGE plpgsql
+  SECURITY DEFINER
+  SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- daemon.validation -----------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
@@ -32,8 +84,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(null, ErrorCode, ErrorMessage, vContext);
 
   RETURN json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 END;
@@ -73,8 +124,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(null, ErrorCode, ErrorMessage, vContext);
 
   RETURN json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 END;
@@ -134,8 +184,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(null, ErrorCode, ErrorMessage, vContext);
 
   RETURN json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 END;
@@ -167,6 +216,8 @@ CREATE OR REPLACE FUNCTION daemon.observer (
 ) RETURNS       SETOF json
 AS $$
 DECLARE
+  vRequestSession text;     -- the session this request entered, once it has
+
   r             record;
 
   uUserId       uuid;
@@ -182,10 +233,15 @@ BEGIN
   SELECT userId INTO uUserId FROM db.session WHERE code = pSession;
 
   IF NOT FOUND OR current_userid() IS DISTINCT FROM uUserId THEN
+    -- nothing a previous request left on the connection speaks for this one
+    PERFORM SetCurrentSession(null);
+    PERFORM SetCurrentUserId(null);
     IF SessionIn(pSession, pAgent, pHost) IS NULL THEN
       PERFORM AuthenticateError(GetErrorMessage());
     END IF;
   ELSE
+    vRequestSession := pSession;  -- known and of this user: a refusal below is theirs
+
     -- A warm pool connection already carries this user, and the full SessionIn
     -- (ValidSession runs crypt()) is skipped per event on purpose. But then a
     -- user locked, or whose password expired, since the connection warmed up
@@ -193,6 +249,8 @@ BEGIN
     -- socket on. The status checks are one indexed read — they run every time.
     PERFORM CheckSessionUser(uUserId, pHost);
   END IF;
+
+  vRequestSession := pSession;
 
   FOR r IN SELECT * FROM EventListener(pPublisher, pSession, pIdentity, pData) AS data
   LOOP
@@ -208,8 +266,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(vRequestSession, ErrorCode, ErrorMessage, vContext);
 
   RETURN NEXT json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 
@@ -247,8 +304,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(null, ErrorCode, ErrorMessage, vContext);
 
   RETURN NEXT json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 
@@ -558,8 +614,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(null, ErrorCode, ErrorMessage, vContext);
 
   RETURN NEXT json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 
@@ -589,6 +644,8 @@ CREATE OR REPLACE FUNCTION daemon.authorize (
 ) RETURNS       json
 AS $$
 DECLARE
+  vRequestSession text;     -- the session this request entered, once it has
+
   r             record;
 
   nToken        bigint;
@@ -603,9 +660,14 @@ DECLARE
   vErrorId      text;
 BEGIN
   PERFORM SetClientHost(pHost);  -- a client request: see CheckIPTable
+  -- nothing a previous request left on the connection speaks for this one
+  PERFORM SetCurrentSession(null);
+  PERFORM SetCurrentUserId(null);
   IF SessionIn(pSession, pAgent, pHost) IS NULL THEN
     PERFORM AuthenticateError(GetErrorMessage());
   END IF;
+
+  vRequestSession := pSession;
 
   SELECT t.id INTO nToken
     FROM db.token_header h INNER JOIN db.token t ON h.id = t.header AND t.type = 'A'
@@ -630,8 +692,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(vRequestSession, ErrorCode, ErrorMessage, vContext);
 
   RETURN json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 END;
@@ -965,8 +1026,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(null, ErrorCode, ErrorMessage, vContext);
 
   -- GetSession refuses by raising, not by returning NULL — AccessDenied,
   -- LoginError, UserLockError, PasswordExpired and LoginIPTableError all land here.
@@ -1642,8 +1702,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(ErrorMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(null, ErrorCode, ErrorMessage, vContext);
 
   -- GetSession refuses a locked or disabled user by raising: a decision about
   -- this request, not a failure of the server. The reason stays in the event log.
@@ -2039,8 +2098,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(null, ErrorCode, ErrorMessage, vContext);
 
   RETURN json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', 'server_error', 'message', ErrorMessage));
 END;
@@ -2066,6 +2124,8 @@ CREATE OR REPLACE FUNCTION daemon.session_open (
 ) RETURNS       SETOF json
 AS $$
 DECLARE
+  vRequestSession text;     -- the session this request entered, once it has
+
   token         jsonb;
 
   vMessage      text;
@@ -2076,11 +2136,16 @@ DECLARE
   vErrorId      text;
 BEGIN
   PERFORM SetClientHost(pHost);  -- a client request: see CheckIPTable
+  -- nothing a previous request left on the connection speaks for this one
+  PERFORM SetCurrentSession(null);
+  PERFORM SetCurrentUserId(null);
   token := TokenValidation(pToken);
 
   IF SessionIn(token->>'sub', pAgent, pHost) IS NULL THEN
     PERFORM AuthenticateError(GetErrorMessage());
   END IF;
+
+  vRequestSession := token->>'sub';
 
   RETURN NEXT token;
 
@@ -2093,8 +2158,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(vRequestSession, ErrorCode, ErrorMessage, vContext);
 
   RETURN NEXT json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 
@@ -2146,8 +2210,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(null, ErrorCode, ErrorMessage, vContext);
 
   RETURN NEXT json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 
@@ -2270,8 +2333,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(null, ErrorCode, ErrorMessage, vContext);
 
   RETURN NEXT json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 
@@ -2354,8 +2416,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(null, ErrorCode, ErrorMessage, vContext);
 
   RETURN NEXT json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 
@@ -2439,8 +2500,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(null, ErrorCode, ErrorMessage, vContext);
 
   RETURN NEXT json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 
@@ -2478,6 +2538,8 @@ CREATE OR REPLACE FUNCTION daemon.session_fetch (
 ) RETURNS       SETOF json
 AS $$
 DECLARE
+  vRequestSession text;     -- the session this request entered, once it has
+
   r             record;
 
   vCode         text;
@@ -2490,6 +2552,9 @@ DECLARE
   vErrorId      text;
 BEGIN
   PERFORM SetClientHost(pHost);  -- a client request: see CheckIPTable
+  -- nothing a previous request left on the connection speaks for this one
+  PERFORM SetCurrentSession(null);
+  PERFORM SetCurrentUserId(null);
   IF NULLIF(pPath, '') IS NULL THEN
     PERFORM RouteIsEmpty();
   END IF;
@@ -2508,6 +2573,8 @@ BEGIN
     PERFORM AuthenticateError(GetErrorMessage());
   END IF;
 
+  vRequestSession := pSession;
+
   FOR r IN SELECT * FROM api.run(pMethod, pPath, pPayload)
   LOOP
     RETURN NEXT r.run;
@@ -2522,8 +2589,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(vRequestSession, ErrorCode, ErrorMessage, vContext);
 
   RETURN NEXT json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 
@@ -2566,6 +2632,8 @@ CREATE OR REPLACE FUNCTION daemon.signed_fetch (
 ) RETURNS       SETOF json
 AS $$
 DECLARE
+  vRequestSession text;     -- the session this request entered, once it has
+
   r             record;
 
   Payload       jsonb;
@@ -2581,6 +2649,9 @@ DECLARE
   passed        boolean;
 BEGIN
   PERFORM SetClientHost(pHost);  -- a client request: see CheckIPTable
+  -- nothing a previous request left on the connection speaks for this one
+  PERFORM SetCurrentSession(null);
+  PERFORM SetCurrentUserId(null);
   IF NULLIF(pPath, '') IS NULL THEN
     PERFORM RouteIsEmpty();
   END IF;
@@ -2616,6 +2687,8 @@ BEGIN
       PERFORM AuthenticateError(GetErrorMessage());
     END IF;
 
+    vRequestSession := pSession;
+
     FOR r IN SELECT * FROM api.run(pMethod, pPath, Payload)
     LOOP
       RETURN NEXT r.run;
@@ -2635,8 +2708,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(vRequestSession, ErrorCode, ErrorMessage, vContext);
 
   RETURN NEXT json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 
@@ -2672,6 +2744,8 @@ CREATE OR REPLACE FUNCTION daemon.fetch (
 ) RETURNS       SETOF json
 AS $$
 DECLARE
+  vRequestSession text;     -- the session this request entered, once it has
+
   r             record;
 
   token         jsonb;
@@ -2685,6 +2759,9 @@ DECLARE
   vErrorId      text;
 BEGIN
   PERFORM SetClientHost(pHost);  -- a client request: see CheckIPTable
+  -- nothing a previous request left on the connection speaks for this one
+  PERFORM SetCurrentSession(null);
+  PERFORM SetCurrentUserId(null);
   IF NULLIF(pPath, '') IS NULL THEN
     PERFORM RouteIsEmpty();
   END IF;
@@ -2705,6 +2782,8 @@ BEGIN
     PERFORM AuthenticateError(GetErrorMessage());
   END IF;
 
+  vRequestSession := vSession;
+
   FOR r IN SELECT * FROM api.run(pMethod, pPath, pPayload)
   LOOP
     RETURN NEXT r.run;
@@ -2721,8 +2800,7 @@ WHEN others THEN
 
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
-  PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
-  PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
+  PERFORM WriteRequestError(vRequestSession, ErrorCode, ErrorMessage, vContext);
 
   RETURN NEXT json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 

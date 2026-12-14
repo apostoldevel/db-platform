@@ -26,6 +26,12 @@ None.
 
 ## Functions
 
+### Error Journal (1.2.59)
+
+| Function | Returns | Purpose |
+|----------|---------|---------|
+| `WriteRequestError(pSession, pCode, pMessage, pContext)` | `void` | Called by every `daemon.*` error handler: writes the E and D rows under the session the request entered (or none), then leaves the connection without an identity and with access checks on |
+
 ### Token Validation
 
 | Function | Returns | Purpose |
