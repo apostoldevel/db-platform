@@ -2027,6 +2027,7 @@ BEGIN
       FROM db.area a
      WHERE a.validtodate <= Now()
        AND NOT EXISTS (SELECT id FROM db.document WHERE area = a.id)
+       FOR UPDATE OF a SKIP LOCKED
   LOOP
     IF api.safely_delete_area(r.id) THEN
       nDeleted := nDeleted + 1;
