@@ -188,6 +188,7 @@ CREATE OR REPLACE FUNCTION EventMessageConfirmEmail (
 AS $$
 DECLARE
   uUserId       uuid;
+  uCode         uuid;
   vCode         text;
   vName         text;
   vDomain       text;
@@ -221,7 +222,9 @@ BEGIN
         vHost := RegGetValueString('CURRENT_CONFIG', 'CONFIG\CurrentProject', 'Host', uUserId);
       END IF;
 
-      vCode := GetVerificationCode(NewVerificationCode(uUserId));
+      -- Create the verification code before reading its value.
+      uCode := NewVerificationCode(uUserId);
+      vCode := GetVerificationCode(uCode);
 
       vNoReply := format('noreply@%s', vDomain);
       vSupport := format('support@%s', vDomain);
