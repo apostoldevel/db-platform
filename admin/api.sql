@@ -2010,6 +2010,7 @@ $$ LANGUAGE plpgsql
 --------------------------------------------------------------------------------
 /**
  * @brief Deletes all expired areas that have no associated documents.
+ *        An area another transaction is changing is waited for, then judged by its new state.
  * @return {int} - Number of areas deleted
  * @see api.safely_delete_area
  * @since 1.0.0
@@ -2027,7 +2028,7 @@ BEGIN
       FROM db.area a
      WHERE a.validtodate <= Now()
        AND NOT EXISTS (SELECT id FROM db.document WHERE area = a.id)
-       FOR UPDATE OF a SKIP LOCKED
+       FOR UPDATE OF a
   LOOP
     IF api.safely_delete_area(r.id) THEN
       nDeleted := nDeleted + 1;
