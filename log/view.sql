@@ -15,12 +15,13 @@ AS
          END,
          datetime, timestamp, username, NULL::char(40), code, scope, event,
          -- Normalize the display text of matching platform events.
-         CASE WHEN code IN (5001, 5002, 5003, 6001, 6002) AND scope IN ('session', 'admin')
-              THEN regexp_replace(text, '([Ss]ession) "[^"]*"', '\1', 'g')
+         CASE WHEN (code IN (6001, 6002) AND scope = 'admin' AND event IN ('phone_mismatch', 'phone_abuse'))
+                OR (code IN (5001, 5002, 5003) AND scope IS NULL AND event = 'session' AND text LIKE 'LeaveSystemContext:%')
+              THEN regexp_replace(text, '([Ss]ession) "[0-9A-Za-z]{40}"', '\1', 'g')
               ELSE text END,
          category, object
     FROM db.log;
 
-COMMENT ON COLUMN EventLog.Session IS 'Always empty: the session code is not a readable property of a log entry. The column stays so that the row shape of the dependent views does not change.';
+COMMENT ON COLUMN EventLog.Session IS 'Not populated. The column stays so that the row shape of the dependent views does not change.';
 
 GRANT SELECT ON EventLog TO administrator;
