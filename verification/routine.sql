@@ -78,7 +78,7 @@ AS $$
 BEGIN
   CASE pType
   WHEN 'M' THEN
-    pCode := coalesce(pCode, gen_random_uuid()::text);
+    pCode := lower(coalesce(pCode, gen_random_uuid()::text));
   WHEN 'P' THEN
     pCode := coalesce(pCode, random_between(100000, 999999)::text);
   ELSE
@@ -115,7 +115,7 @@ $$ LANGUAGE sql STABLE STRICT
 /**
  * @brief Validate a verification code: mark it as used if valid and unused.
  * @param {text} pType - Channel type: M or P
- * @param {text} pCode - Code value to validate
+ * @param {text} pCode - Code value to validate (an email code matches in any letter case)
  * @return {uuid} - User identifier on success, NULL on failure (message set via SetErrorMessage)
  * @since 1.0.0
  */
@@ -132,7 +132,7 @@ BEGIN
   SELECT id, userid, used IS NOT NULL INTO uId, uUserId, utilized
     FROM db.verification_code
    WHERE type = pType
-     AND code = pCode
+     AND code IN (pCode, CASE WHEN pType = 'M' THEN lower(pCode) END)
      AND validFromDate <= Now()
      AND validToDate > Now();
 
