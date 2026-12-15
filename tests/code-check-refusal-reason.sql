@@ -59,7 +59,7 @@ BEGIN
 
   -- Recovery doors: wrong, exhausted, used, success.
   FOREACH path IN ARRAY ARRAY['/user/security/answer', '/user/password/reset'] LOOP
-    rt := NewRecoveryTicket(owner_id, '456789', 'reason test', Now(), clock_timestamp() + interval '10 minutes');
+    rt := NewRecoveryTicket(CASE path WHEN '/user/password/reset' THEN GetUser('admin') ELSE owner_id END, '456789', 'reason test', Now(), clock_timestamp() + interval '10 minutes');
     payload := jsonb_build_object('ticket', rt, 'securityanswer', '000000');
     IF path = '/user/password/reset' THEN payload := payload || '{"password":"Aa1!aaaaaaaa"}'; END IF;
     SELECT j::jsonb INTO ans FROM rest.user(path, payload) j;
@@ -71,13 +71,18 @@ BEGIN
     SELECT j::jsonb INTO ans FROM rest.user(path, payload) j;
     ASSERT ans->>'reason' = 'already_used', format('%s used: %s', path, ans);
     UPDATE db.recovery_ticket SET used = null WHERE ticket = rt;
-    -- success right after refusals in the same session: reason is null, not the previous one
-    -- (a successful reset also substitutes the session user, which a system session cannot do: success is checked on the answer door)
-    CONTINUE WHEN path = '/user/password/reset';
+    -- Verify that success clears the reason. Use a separate ticket owner for password reset.
     payload := jsonb_set(payload, '{securityanswer}', '"456789"');
     SELECT j::jsonb INTO ans FROM rest.user(path, payload) j;
     ASSERT ans->'result' = 'true'::jsonb AND ans ? 'reason' AND ans->'reason' = 'null'::jsonb, format('%s success: %s', path, ans);
   END LOOP;
+
+  -- A ticket that is both out of time and out of attempts is named by the attempts, as the order of the checks has it.
+  rt := NewRecoveryTicket(owner_id, '456789', 'reason test', Now(), clock_timestamp() + interval '10 minutes');
+  UPDATE db.recovery_ticket SET attempts = 5, validToDate = Now() - interval '2 seconds' WHERE ticket = rt;
+  SELECT j::jsonb INTO ans FROM rest.user('/user/security/answer', jsonb_build_object('ticket', rt, 'securityanswer', '456789')) j;
+  ASSERT ans->>'reason' = 'attempts_exhausted' AND ans->'result' = 'false'::jsonb, format('expired and exhausted: %s', ans);
+  ASSERT (SELECT attempts = 5 FROM db.recovery_ticket WHERE ticket = rt), 'attempts do not grow past the limit';
 
   -- Used registration ticket and success on the registration door.
   v := NewRecoveryTicket(owner_id, '456789', 'reason test', Now(), clock_timestamp() + interval '10 minutes');
