@@ -2025,7 +2025,7 @@ BEGIN
   FOR r IN
     SELECT a.id
       FROM db.area a
-     WHERE a.validtodate IS NOT NULL
+     WHERE a.validtodate <= Now()
        AND NOT EXISTS (SELECT id FROM db.document WHERE area = a.id)
   LOOP
     IF api.safely_delete_area(r.id) THEN
