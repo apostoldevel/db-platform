@@ -368,7 +368,9 @@ $$ LANGUAGE plpgsql
 --------------------------------------------------------------------------------
 /**
  * @brief Validates a ticket of the given type against a security answer.
- *        Returns the user id on success, NULL on failure. Sets an error message.
+ *        Returns the user id on success, NULL on failure. Sets an error message
+ *        and a machine reason (GetErrorReason): wrong_code, attempts_exhausted,
+ *        already_used or not_found; NULL on success.
  *
  *        The type is what keeps a registration code from resetting a password:
  *        a registration ticket is issued to whoever asked for it -- the
@@ -398,6 +400,7 @@ BEGIN
   -- No type means a verification ticket: a password recovery ticket answers
   -- only to a caller that asks for R by name.
   pType := coalesce(pType, 'V');
+  PERFORM SetErrorReason(null);
 
   IF locale_code() = 'ru' THEN
     messages[1] := 'Секретный код уже был использован.';
@@ -425,6 +428,7 @@ BEGIN
   IF FOUND THEN
     IF utilized THEN
       PERFORM SetErrorMessage(messages[1]);
+      PERFORM SetErrorReason('already_used');
     ELSE
       IF passed THEN
         PERFORM SetErrorMessage(messages[2]);
@@ -432,6 +436,7 @@ BEGIN
       ELSE
         UPDATE db.recovery_ticket SET attempts = attempts + 1 WHERE ticket = pTicket;
         PERFORM SetErrorMessage(messages[3]);
+        PERFORM SetErrorReason('wrong_code');
       END IF;
     END IF;
   ELSE
@@ -439,8 +444,10 @@ BEGIN
     PERFORM FROM db.recovery_ticket WHERE ticket = pTicket AND type = pType AND attempts >= nAttempts;
     IF FOUND THEN
       PERFORM SetErrorMessage(messages[5]);
+      PERFORM SetErrorReason('attempts_exhausted');
     ELSE
       PERFORM SetErrorMessage(messages[4]);
+      PERFORM SetErrorReason('not_found');
     END IF;
   END IF;
 

@@ -128,6 +128,8 @@ Foundation module providing custom data types, schemas, database users, utility 
 | `GetVar(pType, pName)` | `text` | Get session variable |
 | `SetErrorMessage(pMessage)` | `void` | Store error message in session |
 | `GetErrorMessage()` | `text` | Retrieve error message from session |
+| `SetErrorReason(pReason)` | `void` | Store the machine reason of the last refusal in session |
+| `GetErrorReason()` | `text` | Retrieve the refusal reason (NULL if none) |
 | `InitContext(pObject, pClass, pMethod, pAction)` | `void` | Initialize context variables |
 | `InitParams(pParams)` | `void` | Store context params as JSONB |
 | `SetContextMethod(pMethod)` | `void` | Set context method UUID |

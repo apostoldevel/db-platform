@@ -300,6 +300,47 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- FUNCTION SetErrorReason -----------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Store the machine-readable reason of the last refusal in the session.
+ *        It travels beside the error message, which is localized text.
+ * @param {text} pReason - Reason code, or NULL to clear it
+ * @return {void}
+ * @see GetErrorReason, SetErrorMessage
+ * @since 1.2.59
+ */
+CREATE OR REPLACE FUNCTION SetErrorReason (
+  pReason     text
+) RETURNS     void
+AS $$
+BEGIN
+  PERFORM SetVar('kernel', 'error_reason', coalesce(pReason, ''));
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- FUNCTION GetErrorReason -----------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Retrieve the reason code stored by SetErrorReason in this session.
+ * @return {text} - Reason code, or NULL if none was set or it was cleared
+ * @see SetErrorReason, GetErrorMessage
+ * @since 1.2.59
+ */
+CREATE OR REPLACE FUNCTION GetErrorReason (
+) RETURNS     text
+AS $$
+BEGIN
+  RETURN nullif(GetVar('kernel', 'error_reason'), '');
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- FUNCTION InitContext --------------------------------------------------------
 --------------------------------------------------------------------------------
 /**

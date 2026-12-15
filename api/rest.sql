@@ -546,9 +546,11 @@ BEGIN
 
 	FOR r IN SELECT * FROM jsonb_to_record(pPayload) AS x(ticket uuid, securityanswer text)
 	LOOP
+	  PERFORM SetErrorReason(null);
 	  FOR e IN SELECT * FROM api.check_recovery_ticket(r.ticket, r.securityanswer)
 	  LOOP
-		RETURN NEXT row_to_json(e);
+		RETURN NEXT json_build_object('result', e.result, 'message', e.message,
+		                              'reason', CASE WHEN e.result THEN null ELSE GetErrorReason() END);
 	  END LOOP;
 	END LOOP;
 
@@ -563,9 +565,11 @@ BEGIN
 
 	FOR r IN SELECT * FROM jsonb_to_record(pPayload) AS x(ticket uuid, securityanswer text, password text)
 	LOOP
+	  PERFORM SetErrorReason(null);
 	  FOR e IN SELECT * FROM api.reset_password(r.ticket, r.securityanswer, r.password)
 	  LOOP
-		RETURN NEXT row_to_json(e);
+		RETURN NEXT json_build_object('result', e.result, 'message', e.message,
+		                              'reason', CASE WHEN e.result THEN null ELSE GetErrorReason() END);
 	  END LOOP;
 	END LOOP;
 
@@ -600,9 +604,11 @@ BEGIN
 
 	FOR r IN SELECT * FROM jsonb_to_record(pPayload) AS x(ticket uuid, code text)
 	LOOP
+	  PERFORM SetErrorReason(null);
 	  FOR e IN SELECT * FROM api.check_registration_code(r.ticket, r.code)
 	  LOOP
-		RETURN NEXT row_to_json(e);
+		RETURN NEXT json_build_object('result', e.result, 'message', e.message,
+		                              'reason', CASE WHEN e.result THEN null ELSE GetErrorReason() END);
 	  END LOOP;
 	END LOOP;
 
