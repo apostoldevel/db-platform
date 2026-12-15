@@ -7869,8 +7869,8 @@ BEGIN
       -- Report, do not raise: this is called from the caller's own EXCEPTION
       -- block, where raising would replace the error being handled with this one.
       PERFORM SafeWriteToEventLog('W', 5001, 'session',
-        format('LeaveSystemContext: could not substitute back into session "%s": %s',
-               vSession, SQLERRM));
+        format('LeaveSystemContext: could not substitute back into the session: %s',
+               SQLERRM));
     END;
 
     -- Its own block. Closing the session is the whole purpose of this function,
@@ -7888,8 +7888,8 @@ BEGIN
       -- Not silence. A session that is still valid and would not close is a leak,
       -- and the only place it can be noticed is here.
       PERFORM SafeWriteToEventLog('E', 5002, 'session',
-        format('LeaveSystemContext: session "%s" could not be closed: %s',
-               vSession, SQLERRM));
+        format('LeaveSystemContext: the session could not be closed: %s',
+               SQLERRM));
     END;
   END IF;
 
@@ -7901,8 +7901,8 @@ BEGIN
       -- back in leaves it with none at all — and the caller finds out from the
       -- next api call rather than from here.
       PERFORM SafeWriteToEventLog('E', 5003, 'session',
-        format('LeaveSystemContext: could not re-enter session "%s": %s',
-               vRestore, SQLERRM));
+        format('LeaveSystemContext: could not re-enter the session: %s',
+               SQLERRM));
     END;
   END IF;
 END;

@@ -1112,7 +1112,7 @@ BEGIN
        AND json->>'phone' != pPhone;
 
     IF FOUND THEN
-      PERFORM WriteToEventLog('W', 6001, 'admin', 'phone_mismatch', format('Different phone number registration attempt from the same session. Phone: "%s". Session "%s" closed.', pPhone, current_session()));
+      PERFORM WriteToEventLog('W', 6001, 'admin', 'phone_mismatch', format('Different phone number registration attempt from the same session. Phone: "%s". Session closed.', pPhone));
       PERFORM SessionOut(current_session(), false);
       RETURN gen_random_uuid();
     END IF;
@@ -1124,7 +1124,7 @@ BEGIN
        AND json->>'phone' = pPhone;
 
     IF nCount > coalesce(nullif(greatest(RegGetValueInteger('CURRENT_CONFIG', 'CONFIG\CurrentProject\Ticket', 'PhoneRequestLimit', null), 0), 0), 3) THEN
-      PERFORM WriteToEventLog('W', 6002, 'admin', 'phone_abuse', format('Registration limit exceeded for phone "%s" from the same session. Session "%s" closed.', pPhone, current_session()));
+      PERFORM WriteToEventLog('W', 6002, 'admin', 'phone_abuse', format('Registration limit exceeded for phone "%s" from the same session. Session closed.', pPhone));
       PERFORM SessionOut(current_session(), false);
       RETURN gen_random_uuid();
     END IF;

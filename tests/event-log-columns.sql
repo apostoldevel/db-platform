@@ -48,4 +48,58 @@ BEGIN
 END;
 $$;
 
+-- Check display text for current and legacy platform events.
+DO $$
+DECLARE
+  key_path constant text := 'CONFIG\CurrentProject\Ticket';
+  phone constant text := '70000000001';
+  system_client text := oauth2_system_client_id();
+  client_secret text;
+  code_a text;
+  code_b text;
+  old_code constant text := repeat('e', 40);
+  ticket_id uuid;
+BEGIN
+  SELECT secret INTO STRICT client_secret FROM oauth2.audience WHERE code = system_client;
+
+  -- Another phone from the same session: the session is closed, the warning must not name it.
+  code_a := SignIn(CreateSystemOAuth2(), system_client, client_secret, 'event text test', '127.0.0.1');
+  ASSERT code_a IS NOT NULL AND current_session() = code_a, 'the test session is the one the function sees';
+  INSERT INTO db.api_log(path, session, json) VALUES ('/user/registration/code', code_a, jsonb_build_object('phone', 'another'));
+  ticket_id := api.registration_code_by_phone(phone);
+  ASSERT EXISTS (SELECT FROM db.log WHERE event = 'phone_mismatch' AND text LIKE '%' || phone || '%'),
+         'The mismatch warning was not written (the test must be able to fail)';
+  ASSERT NOT EXISTS (SELECT FROM db.log WHERE text LIKE '%' || code_a || '%'), 'mismatch warning names the session';
+
+  -- Too many requests from one session.
+  code_b := SignIn(CreateSystemOAuth2(), system_client, client_secret, 'event text test', '127.0.0.1');
+  ASSERT code_b IS NOT NULL AND code_b <> code_a;
+  PERFORM RegSetValueInteger('CURRENT_CONFIG', key_path, 'PhoneRequestLimit', 1, null);
+  INSERT INTO db.api_log(path, session, json) VALUES ('/user/registration/code', code_b, jsonb_build_object('phone', phone));
+  INSERT INTO db.api_log(path, session, json) VALUES ('/user/registration/code', code_b, jsonb_build_object('phone', phone));
+  ticket_id := api.registration_code_by_phone(phone);
+  ASSERT EXISTS (SELECT FROM db.log WHERE event = 'phone_abuse' AND text LIKE '%' || phone || '%'),
+         'The abuse warning was not written (the test must be able to fail)';
+  ASSERT NOT EXISTS (SELECT FROM db.log WHERE text LIKE '%' || code_b || '%'), 'abuse warning names the session';
+
+  -- Check display text for legacy platform event fixtures.
+  INSERT INTO db.log(type, code, scope, event, text)
+  VALUES ('W', 6001, 'admin', 'phone_mismatch',
+          'Different phone number registration attempt from the same session. Phone: "1". Session "' || old_code || '" closed.'),
+         ('W', 6002, 'admin', 'phone_abuse',
+          'Registration limit exceeded for phone "1" from the same session. Session "' || old_code || '" closed.');
+  INSERT INTO db.log(type, code, scope, event, text)
+  VALUES ('W', 5001, 'session', 'x1', 'LeaveSystemContext: could not substitute back into session "' || old_code || '": boom'),
+         ('E', 5002, 'session', 'x2', 'LeaveSystemContext: session "' || old_code || '" could not be closed: boom'),
+         ('E', 5003, 'session', 'x3', 'LeaveSystemContext: could not re-enter session "' || old_code || '": boom');
+  ASSERT (SELECT count(*) FROM db.log WHERE text LIKE '%' || old_code || '%') = 5, 'old entries are stored as they were';
+  ASSERT (SELECT count(*) FROM EventLog WHERE event IN ('x1','x2','x3') AND text LIKE '%boom') = 3, 'the rest of the text is kept (5001-5003)';
+  ASSERT (SELECT count(*) FROM EventLog WHERE text LIKE '%' || old_code || '%') = 0, 'EventLog text';
+  ASSERT (SELECT count(*) FROM api.event_log WHERE text LIKE '%' || old_code || '%') = 0, 'api.event_log text';
+  ASSERT (SELECT count(*) FROM api.list_event_log(NULL, '{"event":"phone_abuse"}'::jsonb) WHERE text LIKE '%' || old_code || '%') = 0, 'list_event_log text';
+  ASSERT (SELECT count(*) FROM EventLog WHERE event IN ('phone_mismatch', 'phone_abuse') AND text LIKE '%Phone: "1".%' ) = 1,
+         'the rest of the text is kept';
+END;
+$$;
+
 ROLLBACK;
