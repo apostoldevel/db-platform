@@ -6421,7 +6421,9 @@ $$ LANGUAGE plpgsql
 --------------------------------------------------------------------------------
 /**
  * @brief Marks users as offline if their sessions have not been updated within the given interval.
- * @param {interval} pOffTime - Inactivity threshold (defaults to '5 minute')
+ * @param {interval} pOffTime - Inactivity threshold (defaults to '5 minute'). Must be
+ *        longer than a minute: UpdateSessionStats writes the activity
+ *        of a session once a minute
  * @return {void}
  * @since 1.0.0
  */
@@ -6872,6 +6874,17 @@ $$ LANGUAGE plpgsql
 /**
  * @brief Updates session activity statistics: marks user as online, updates last input time and IP.
  *
+ *        Written at most once a minute, so most requests only read. The marks
+ *        of the user and the profile are written at once when the user does
+ *        not read online, the address changed, or the connection state is
+ *        empty while an address is known (after CheckOffline, or after the
+ *        first request from a new address: the state counts the sessions at
+ *        the address, and the session takes it after the profile). The session
+ *        is written at once when its agent or host changed. Readers of
+ *        db.profile.input_last and db.session.updated may therefore see a time
+ *        up to a minute old. Re-authentication (SessionIn with a salt) has no
+ *        such limit.
+ *
  *        Statistics, not state, and written at the end of a request whose own
  *        work may already hold rows of the same user (SetArea and SetLocale take
  *        the session, then the profile). Waiting here for a row another
@@ -6886,6 +6899,12 @@ $$ LANGUAGE plpgsql
  *        set yet. One wait remains: when the session has been idle for over
  *        an hour, the trigger rotates its token (a unique key), and the
  *        update waits for a transaction adding a listener to the session.
+ *
+ *        A session or a profile this transaction has already stamped
+ *        (SessionIn with a salt, on the authentication request) is not written
+ *        again, whatever changed: a second write of one row re-checks its
+ *        foreign keys and waits for the user row, which a change of e-mail or
+ *        phone holds while it goes on to the profile and the sessions.
  * @param {varchar} pSession - Session code
  * @param {text} pAgent - User-Agent string
  * @param {inet} pHost - Client IP address
@@ -6908,13 +6927,30 @@ BEGIN
    WHERE s.code = pSession;
 
   IF FOUND THEN
-    PERFORM UpdateSessionUserStats(uUserId, uScope, pHost);
+    PERFORM FROM db.user u LEFT JOIN db.profile p ON p.userid = u.id AND p.scope = uScope
+      WHERE u.id = uUserId
+        AND p.input_last IS DISTINCT FROM now()
+        AND (get_bit(u.status, 2) = 0 OR get_bit(u.status, 3) = 1
+             OR p.input_last IS NULL
+             OR p.input_last < now() - INTERVAL '1 minute'
+             OR p.lc_ip IS DISTINCT FROM coalesce(pHost, p.lc_ip)
+             OR (p.state = B'000' AND p.lc_ip IS NOT NULL));
 
-    PERFORM FROM db.session WHERE code = pSession FOR NO KEY UPDATE SKIP LOCKED;
+    IF FOUND THEN
+      PERFORM UpdateSessionUserStats(uUserId, uScope, pHost);
+    END IF;
+
+    PERFORM FROM db.session
+      WHERE code = pSession
+        AND updated <> now()
+        AND (updated < now() - INTERVAL '1 minute'
+             OR agent <> coalesce(pAgent, agent)
+             OR host IS DISTINCT FROM coalesce(pHost, host))
+        FOR NO KEY UPDATE SKIP LOCKED;
 
     IF FOUND THEN
       UPDATE db.session
-         SET updated = localtimestamp,
+         SET updated = now(),
              agent = coalesce(pAgent, agent),
              host = coalesce(pHost, host)
        WHERE code = pSession;
@@ -7007,6 +7043,10 @@ $$ LANGUAGE plpgsql
  *        the user or the profile here would close a cycle with it (40P01). The
  *        session is written once: a second write of the same row in one
  *        transaction re-checks its foreign keys, which waits for the user row.
+ *
+ *        The write may wait for a transaction holding the session. The marks
+ *        follow the row as written: none for a session closed meanwhile, else
+ *        the user and the scope the session has by then.
  * @param {varchar} pSession - Session code
  * @param {text} pAgent - User-Agent string
  * @param {inet} pHost - Client IP address
@@ -7026,6 +7066,7 @@ DECLARE
   up            db.user%rowtype;
 
   uUserId       uuid;
+  uArea         uuid;
   uScope        uuid;
 
   nToken        bigint;
@@ -7035,9 +7076,9 @@ DECLARE
 BEGIN
   IF ValidSession(pSession) THEN
 
-    SELECT s.oauth2, s.token, s.userid, a.scope INTO nOAuth2, nToken, uUserId, uScope
-      FROM db.session s INNER JOIN db.area a ON s.area = a.id
-     WHERE s.code = pSession;
+    SELECT oauth2, token, userid INTO nOAuth2, nToken, uUserId
+      FROM db.session
+     WHERE code = pSession;
 
     SELECT * INTO up FROM db.user WHERE id = uUserId;
 
@@ -7053,14 +7094,17 @@ BEGIN
 
     IF pSalt IS NOT NULL THEN
       UPDATE db.session
-         SET updated = localtimestamp,
+         SET updated = now(),
              agent = coalesce(pAgent, agent),
              host = coalesce(pHost, host),
              salt = coalesce(pSalt, salt)
        WHERE code = pSession
-      RETURNING token INTO nToken;
+      RETURNING token, area, userid INTO nToken, uArea, uUserId;
 
-      PERFORM UpdateSessionUserStats(uUserId, uScope, pHost);
+      IF FOUND THEN
+        SELECT scope INTO uScope FROM db.area WHERE id = uArea;
+        PERFORM UpdateSessionUserStats(uUserId, uScope, pHost);
+      END IF;
     END IF;
 
     RETURN GetToken(nToken);
