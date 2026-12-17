@@ -1686,12 +1686,13 @@ $$ LANGUAGE plpgsql
  * attached to the object and is the object's own: it has the owner of the object (NewObjectFile creates it
  * so), or it lies in the object's folder, /<class>/<object>/, whose files keep
  * their owner when the object changes its own. Any other file takes the write
- * bit of the file itself. The caller has checked the right to the object.
+ * bit of the file itself. Writing a file in an object folder also requires
+ * permission to write that folder. The caller has checked the right to the object.
  *
  * @param {uuid} pObject - Object identifier
  * @param {uuid} pFile - File identifier
  * @return {boolean} - TRUE if the file may be changed or deleted
- * @see CheckFileAccess, CheckFilePublish
+ * @see CheckFileAccess, CheckObjectFolder, CheckFilePublish
  * @since 1.2.61
  */
 CREATE OR REPLACE FUNCTION CheckObjectFileWrite (
@@ -1704,6 +1705,11 @@ DECLARE
   uFolder   uuid;
   bOwn      boolean;
 BEGIN
+  IF EXISTS (SELECT FROM db.file WHERE id = pFile
+              AND CheckObjectFolder(concat(CollectFilePath(parent), '/', name), pObject) IS FALSE) THEN
+    RETURN false;
+  END IF;
+
   IF CheckFileAccess(pFile, B'010') THEN
     RETURN true;
   END IF;

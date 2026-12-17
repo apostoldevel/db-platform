@@ -63,8 +63,8 @@ GRANT SELECT ON api.file_data TO administrator;
  * @param {text} pFail - Failure callback function name
  * @return {SETOF api.file} - The created or updated file record
  * @throws ReadOnlyError - When the session's account is read-only and is not apibot (a read-only administrator is refused too, CanPassReadOnly)
- * @throws AccessDenied - When the file exists and the session holds no write bit on it (CheckFileAccess), when a new, moved or renamed file goes to a place the session may not write (CheckFileMove), when pOwner names a user other than the session's own (new file) or the current owner (existing file) and the session is not privileged, or the entry lands under /public and the session may not publish (CheckFilePublish)
- * @see SetFile, NewFilePath, CheckFileAccess, CheckFileMove
+ * @throws AccessDenied - When the file exists and the session holds no write bit on it (CheckFileAccess) or may not write its object folder (CheckObjectFolder), when a new, moved or renamed file goes to a place the session may not write (CheckFileMove), when pOwner names a user other than the session's own (new file) or the current owner (existing file) and the session is not privileged, or the entry lands under /public and the session may not publish (CheckFilePublish)
+ * @see SetFile, NewFilePath, CheckFileAccess, CheckObjectFolder, CheckFileMove
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.set_file (
@@ -110,10 +110,10 @@ BEGIN
     SELECT id INTO pId FROM db.file WHERE path = NormalizeFilePath(pPath) AND name = pName;
   END IF;
 
-  -- An existing file is written only with the write bit on it: the mask
-  -- decides for a change of content, name or place as it does for reading.
-  -- An id nothing carries stays what it was — SetFile's no-op — not a refusal.
-  IF pId IS NOT NULL AND EXISTS (SELECT 1 FROM db.file WHERE id = pId) AND NOT CheckFileAccess(pId, B'010') THEN
+  -- An existing file requires its write bit and permission to write its object folder.
+  IF EXISTS (SELECT FROM db.file WHERE id = pId
+              AND (NOT CheckFileAccess(pId, B'010')
+                   OR CheckObjectFolder(concat(CollectFilePath(parent), '/', name)) IS FALSE)) THEN
     PERFORM AccessDenied();
   END IF;
 
@@ -247,14 +247,14 @@ $$ LANGUAGE plpgsql
  * @brief Delete a file by identifier.
  *
  * A file that does not exist answers false, as before; one that exists is
- * deleted only with the write bit on it (CheckFileAccess) — the same bit
- * api.set_file asks for, since 1.2.24.
+ * deleted only with the write bit on it (CheckFileAccess) and permission
+ * to write its object folder (CheckObjectFolder).
  *
  * @param {uuid} pId - File identifier to delete
  * @return {boolean} - TRUE if the file was deleted
  * @throws ReadOnlyError - When the session's account is read-only and is not apibot (a read-only administrator is refused too, CanPassReadOnly)
- * @throws AccessDenied - When the file exists and the session holds no write bit on it
- * @see DeleteFile, CheckFileAccess
+ * @throws AccessDenied - When the file exists and the session holds no write bit on it or may not write its object folder
+ * @see DeleteFile, CheckFileAccess, CheckObjectFolder
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.delete_file (
@@ -275,7 +275,9 @@ BEGIN
     RETURN false;
   END IF;
 
-  IF NOT CheckFileAccess(pId, B'010') THEN
+  IF NOT CheckFileAccess(pId, B'010') OR EXISTS (
+    SELECT FROM db.file WHERE id = pId
+      AND CheckObjectFolder(concat(CollectFilePath(parent), '/', name)) IS FALSE) THEN
     PERFORM AccessDenied();
   END IF;
 

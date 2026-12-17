@@ -259,5 +259,13 @@ SELECT is(attach('colleague', 'others', null, 'photo.png', '~/', 'four'), 'OK', 
 SELECT is(attach('colleague', 'others', null, 'photo.png', '~/', null, -1), 'OK', 'and removes it');
 SELECT is(file_test.file(file_test.folder('others') || 'photo.png'), null, 'the file goes with the attachment');
 
+-- The owner may update and delete an ordinary file in the object's folder.
+SELECT is(put('owner', folder('owners'), 'ordinary.txt', 'one'), 'OK', 'the object owner creates a file');
+SELECT is(put('owner', folder('owners'), 'ordinary.txt', 'two'), 'OK', 'the object owner updates the file');
+SELECT is(file_test.body(folder('owners') || 'ordinary.txt'), 'two', 'the file contains the new content');
+SELECT is(run('owner', format('SELECT api.delete_file(%L)', file_test.file(folder('owners') || 'ordinary.txt'))),
+          'OK', 'the object owner deletes the file');
+SELECT is(file_test.file(folder('owners') || 'ordinary.txt'), null, 'the file is deleted');
+
 SELECT * FROM finish();
 ROLLBACK;
