@@ -1072,7 +1072,9 @@ $$ LANGUAGE plpgsql
  * @brief Initiates phone number verification during user registration. Includes rate-limiting and anti-abuse checks.
  * @param {text} pPhone - Phone number
  * @param {text} pHashCode - HashCash proof-of-work code
- * @return {uuid} - Registration ticket (returns a random UUID if rate-limited, to prevent enumeration)
+ * @return {uuid} - Registration ticket (returns a random UUID within PhoneResendInterval of the previous code)
+ * @throws ERR-429-364 - The session asked for more than PhoneNumberLimit numbers or more than PhoneRequestLimit
+ *         times for this one, or the hourly allowance of the number is used up. The session stays open.
  * @see RegistrationCodeByPhone
  * @since 1.0.0
  */
@@ -1085,6 +1087,8 @@ DECLARE
   vRecipientKey     text;
   uTicket           uuid;
 
+  vDigits           text;
+  nOthers           int;
   nCount            int;
 
   vInitiator        text;
@@ -1096,6 +1100,27 @@ BEGIN
   -- Serialize the resend decision and ticket replacement for this phone.
   PERFORM pg_advisory_xact_lock(hashtextextended('registration-phone:' || vInitiator, 0));
 
+  -- Serialize the requests of one session: each sees what the others were granted.
+  PERFORM pg_advisory_xact_lock(hashtextextended('registration-session:' || current_session(), 0));
+
+  -- Requests of this session by number, whatever the spelling. Refused requests
+  -- (they carry an event) do not count. api.run journals the current request
+  -- before it gets here, so nCount includes it.
+  vDigits := regexp_replace(pPhone, '[^0-9]', '', 'g');
+
+  SELECT count(DISTINCT l.digits) FILTER (WHERE l.digits <> vDigits), count(*) FILTER (WHERE l.digits = vDigits)
+    INTO nOthers, nCount
+    FROM (SELECT regexp_replace(json->>'phone', '[^0-9]', '', 'g') AS digits
+            FROM db.api_log
+           WHERE path = '/user/registration/code'
+             AND session = current_session()
+             AND eventId IS NULL) l;
+
+  IF nOthers >= coalesce(nullif(greatest(RegGetValueInteger('CURRENT_CONFIG', 'CONFIG\CurrentProject\Ticket', 'PhoneNumberLimit', null), 0), 0), 3)
+     OR nCount > coalesce(nullif(greatest(RegGetValueInteger('CURRENT_CONFIG', 'CONFIG\CurrentProject\Ticket', 'PhoneRequestLimit', null), 0), 0), 3) THEN
+    RAISE EXCEPTION 'ERR-429-364: %', GetErrorCatalogMessage('ERR-429-364');
+  END IF;
+
   PERFORM
     FROM db.recovery_ticket
    WHERE initiator = vInitiator
@@ -1104,31 +1129,6 @@ BEGIN
      AND (validToDate >= issued_expires OR validToDate > Now());
 
   IF NOT FOUND THEN
-
-    PERFORM
-      FROM db.api_log
-     WHERE path = '/user/registration/code'
-       AND session = current_session()
-       AND json->>'phone' != pPhone;
-
-    IF FOUND THEN
-      PERFORM WriteToEventLog('W', 6001, 'admin', 'phone_mismatch', format('Different phone number registration attempt from the same session. Phone: "%s". Session closed.', pPhone));
-      PERFORM SessionOut(current_session(), false);
-      RETURN gen_random_uuid();
-    END IF;
-
-    SELECT count(id) INTO nCount
-      FROM db.api_log
-     WHERE path = '/user/registration/code'
-       AND session = current_session()
-       AND json->>'phone' = pPhone;
-
-    IF nCount > coalesce(nullif(greatest(RegGetValueInteger('CURRENT_CONFIG', 'CONFIG\CurrentProject\Ticket', 'PhoneRequestLimit', null), 0), 0), 3) THEN
-      PERFORM WriteToEventLog('W', 6002, 'admin', 'phone_abuse', format('Registration limit exceeded for phone "%s" from the same session. Session closed.', pPhone));
-      PERFORM SessionOut(current_session(), false);
-      RETURN gen_random_uuid();
-    END IF;
-
     IF IsUserRole(GetGroup('system'), session_userid()) THEN
       SELECT a.secret INTO vOAuthSecret FROM oauth2.audience a WHERE a.code = session_username();
       IF FOUND THEN

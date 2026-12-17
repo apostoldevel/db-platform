@@ -48,40 +48,11 @@ BEGIN
 END;
 $$;
 
--- Check display text for current and legacy platform events.
+-- Check display text for legacy platform events.
 DO $$
 DECLARE
-  key_path constant text := 'CONFIG\CurrentProject\Ticket';
-  phone constant text := '70000000001';
-  system_client text := oauth2_system_client_id();
-  client_secret text;
-  code_a text;
-  code_b text;
   old_code constant text := repeat('e', 40);
-  ticket_id uuid;
 BEGIN
-  SELECT secret INTO STRICT client_secret FROM oauth2.audience WHERE code = system_client;
-
-  -- Another phone from the same session: the session is closed, the warning must not name it.
-  code_a := SignIn(CreateSystemOAuth2(), system_client, client_secret, 'event text test', '127.0.0.1');
-  ASSERT code_a IS NOT NULL AND current_session() = code_a, 'the test session is the one the function sees';
-  INSERT INTO db.api_log(path, session, json) VALUES ('/user/registration/code', code_a, jsonb_build_object('phone', 'another'));
-  ticket_id := api.registration_code_by_phone(phone);
-  ASSERT EXISTS (SELECT FROM db.log WHERE event = 'phone_mismatch' AND text LIKE '%' || phone || '%'),
-         'The mismatch warning was not written (the test must be able to fail)';
-  ASSERT NOT EXISTS (SELECT FROM db.log WHERE text LIKE '%' || code_a || '%'), 'mismatch warning names the session';
-
-  -- Too many requests from one session.
-  code_b := SignIn(CreateSystemOAuth2(), system_client, client_secret, 'event text test', '127.0.0.1');
-  ASSERT code_b IS NOT NULL AND code_b <> code_a;
-  PERFORM RegSetValueInteger('CURRENT_CONFIG', key_path, 'PhoneRequestLimit', 1, null);
-  INSERT INTO db.api_log(path, session, json) VALUES ('/user/registration/code', code_b, jsonb_build_object('phone', phone));
-  INSERT INTO db.api_log(path, session, json) VALUES ('/user/registration/code', code_b, jsonb_build_object('phone', phone));
-  ticket_id := api.registration_code_by_phone(phone);
-  ASSERT EXISTS (SELECT FROM db.log WHERE event = 'phone_abuse' AND text LIKE '%' || phone || '%'),
-         'The abuse warning was not written (the test must be able to fail)';
-  ASSERT NOT EXISTS (SELECT FROM db.log WHERE text LIKE '%' || code_b || '%'), 'abuse warning names the session';
-
   -- Build legacy event fixtures through the platform log writer.
   PERFORM WriteToEventLog('W', 6001, 'admin', 'phone_mismatch',
           'Different phone number registration attempt from the same session. Phone: "1". Session "' || old_code || '" closed.');

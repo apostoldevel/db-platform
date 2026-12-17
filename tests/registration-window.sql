@@ -163,8 +163,78 @@ BEGIN
   ASSERT EXISTS (SELECT FROM db.recovery_ticket WHERE ticket = next_id), 'Threshold allows the boundary count';
   UPDATE db.recovery_ticket SET validFromDate = Now() - interval '3 seconds', validToDate = Now() WHERE ticket = next_id;
   INSERT INTO db.api_log(path, session, json) VALUES ('/user/registration/code', session_code, jsonb_build_object('phone', phone));
-  next_id := api.registration_code_by_phone(phone);
-  ASSERT NOT EXISTS (SELECT FROM db.recovery_ticket WHERE ticket = next_id), 'Threshold rejects the next request';
+  BEGIN
+    PERFORM api.registration_code_by_phone(phone);
+    RAISE EXCEPTION 'Expected the threshold to refuse the next request';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM NOT LIKE 'ERR-429-364:%' THEN RAISE; END IF;
+  END;
+  ASSERT current_session() = session_code AND EXISTS (SELECT FROM db.session WHERE code = session_code),
+         'A refused request keeps the session';
+END;
+$$;
+
+-- Several numbers in one session, through the route and its journal.
+DO $$
+DECLARE
+  key_path constant text := 'CONFIG\CurrentProject\Ticket';
+  system_client text := oauth2_system_client_id();
+  client_secret text;
+  session_code text;
+  answer jsonb;
+  step record;
+BEGIN
+  SELECT secret INTO STRICT client_secret FROM oauth2.audience WHERE code = system_client;
+  PERFORM RegSetValueInteger('CURRENT_CONFIG', key_path, 'PhoneRequestLimit', 3, null);
+  session_code := SignIn(CreateSystemOAuth2(), system_client, client_secret, 'registration numbers', '127.0.0.1');
+  ASSERT session_code IS NOT NULL;
+
+  FOR step IN
+    SELECT * FROM (VALUES
+      (1, '70000000201', true,  'the first number'),
+      (2, '70000000202', true,  'a corrected number'),
+      (3, '70000000203', true,  'the third number'),
+      (4, '70000000204', false, 'the fourth number'),
+      (5, '70000000205', false, 'one more number'),
+      (6, '70000000201', true,  'a known number after a refusal'),
+      (7, '+7 000 000-02-01', true, 'another spelling of a known number'),
+      (8, '70000000201', false, 'the fourth request for one number'),
+      (9, '70000000202', true,  'another known number after that refusal')
+    ) AS x(id, phone, granted, title) ORDER BY id
+  LOOP
+    -- The resend interval of the earlier codes is over.
+    UPDATE db.recovery_ticket t SET validFromDate = Now() - (step.id * 1000 + n.num) * interval '1 second'
+      FROM (SELECT ticket, row_number() OVER () AS num FROM db.recovery_ticket WHERE type = 'V') n
+     WHERE t.ticket = n.ticket;
+
+    SELECT r::jsonb INTO STRICT answer
+      FROM api.run('POST', '/api/v1/user/registration/code', jsonb_build_object('phone', step.phone)) r;
+
+    IF step.granted THEN
+      ASSERT EXISTS (SELECT FROM db.recovery_ticket WHERE ticket = (answer->>'ticket')::uuid AND type = 'V'),
+             format('Expected a ticket for %s, got %s', step.title, answer);
+    ELSE
+      ASSERT answer#>>'{error,code}' = '429' AND answer#>>'{error,error}' = 'ERR-429-364',
+             format('Expected a refusal for %s, got %s', step.title, answer);
+    END IF;
+    ASSERT current_session() = session_code AND EXISTS (SELECT FROM db.session WHERE code = session_code),
+           format('The session is open after %s', step.title);
+  END LOOP;
+
+  PERFORM RegSetValueInteger('CURRENT_CONFIG', key_path, 'PhoneNumberLimit', 4, null);
+  UPDATE db.recovery_ticket SET validFromDate = Now() - interval '10 hours' WHERE ticket = (answer->>'ticket')::uuid;
+  SELECT r::jsonb INTO STRICT answer
+    FROM api.run('POST', '/api/v1/user/registration/code', '{"phone":"70000000204"}') r;
+  ASSERT EXISTS (SELECT FROM db.recovery_ticket WHERE ticket = (answer->>'ticket')::uuid),
+         format('PhoneNumberLimit sets the limit, got %s', answer);
+
+  -- A new session starts its own count.
+  PERFORM RegSetValueInteger('CURRENT_CONFIG', key_path, 'PhoneNumberLimit', 3, null);
+  UPDATE db.recovery_ticket SET validFromDate = Now() - interval '11 hours' WHERE ticket = (answer->>'ticket')::uuid;
+  session_code := SignIn(CreateSystemOAuth2(), system_client, client_secret, 'registration numbers', '127.0.0.1');
+  SELECT r::jsonb INTO STRICT answer
+    FROM api.run('POST', '/api/v1/user/registration/code', '{"phone":"70000000205"}') r;
+  ASSERT EXISTS (SELECT FROM db.recovery_ticket WHERE ticket = (answer->>'ticket')::uuid), 'A new session has its own count';
 END;
 $$;
 ROLLBACK;

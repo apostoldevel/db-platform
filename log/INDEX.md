@@ -119,8 +119,8 @@ Combined: `WHERE scope = 'ocpp.status' AND code = 4022 AND category = 'connector
 
 | Code | Event | Description |
 |------|-------|-------------|
-| 6001 | phone_mismatch | Registration: different phone attempt |
-| 6002 | phone_abuse | Registration: limit exceeded |
+| 6001 | phone_mismatch | Registration: different phone attempt (no longer written; kept for older entries) |
+| 6002 | phone_abuse | Registration: limit exceeded (no longer written; kept for older entries) |
 | 6010 | login | User logged in |
 | 6011 | logout | User logged out |
 | 6012 | password | Password changed (type W) |
