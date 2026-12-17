@@ -204,7 +204,7 @@ CREATE OR REPLACE VIEW apiLog (Id, DateTime, su, Session, UserName,
 AS
   SELECT id, datetime, su, left(encode(sha256(convert_to(session, 'utf8')), 'hex'), 40)::char(40), username,
          path, json, nonce, to_timestamp(nonce / 1000000), signature,
-         round(extract(second from runtime)::numeric, 3), eventid, null
+         round(extract(epoch from runtime)::numeric, 3), eventid, null
     FROM db.api_log;
 
 GRANT SELECT ON apiLog TO administrator;

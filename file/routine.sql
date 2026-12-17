@@ -929,6 +929,7 @@ BEGIN
     FOR i IN 1..array_length(arPath, 1)
     LOOP
       uId := GetFile(uId, arPath[i]);
+      EXIT WHEN uId IS NULL;
     END LOOP;
   END IF;
 
