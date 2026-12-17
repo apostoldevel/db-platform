@@ -63,8 +63,8 @@ GRANT SELECT ON api.file_data TO administrator;
  * @param {text} pFail - Failure callback function name
  * @return {SETOF api.file} - The created or updated file record
  * @throws ReadOnlyError - When the session's account is read-only and is not apibot (a read-only administrator is refused too, CanPassReadOnly)
- * @throws AccessDenied - When the file exists and the session holds no write bit on it (CheckFileAccess), when a new or moved file goes to a directory the session may not write (CheckFilePath), when pOwner names a user other than the session's own (new file) or the current owner (existing file) and the session is not privileged, or the entry lands under /public and the session may not publish (CheckFilePublish)
- * @see SetFile, NewFilePath, CheckFileAccess, CheckFilePath
+ * @throws AccessDenied - When the file exists and the session holds no write bit on it (CheckFileAccess), when a new, moved or renamed file goes to a place the session may not write (CheckFileMove), when pOwner names a user other than the session's own (new file) or the current owner (existing file) and the session is not privileged, or the entry lands under /public and the session may not publish (CheckFilePublish)
+ * @see SetFile, NewFilePath, CheckFileAccess, CheckFileMove
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.set_file (
@@ -89,7 +89,6 @@ CREATE OR REPLACE FUNCTION api.set_file (
 AS $$
 DECLARE
   vTarget   text;
-  vCurrent  text;
   uOwner    uuid;
 BEGIN
   -- A read-only account stores no file. The bot apibot (itself read-only) is
@@ -102,7 +101,10 @@ BEGIN
     PERFORM ReadOnlyError();
   END IF;
 
-  pPath := NULLIF(NULLIF(pPath, '/'), '');
+  -- A path without a segment names no directory.
+  IF path_to_array(pPath) IS NULL THEN
+    pPath := null;
+  END IF;
 
   IF pId IS NULL THEN
     SELECT id INTO pId FROM db.file WHERE path = NormalizeFilePath(pPath) AND name = pName;
@@ -126,24 +128,20 @@ BEGIN
     END IF;
   END IF;
 
-  -- A new file, or one that changes its directory, is a write into the
-  -- directory it goes to. A file written where it lies asks nothing more, and
-  -- without a path it stays where its parent is, whatever path it was made with.
-  IF pId IS NOT NULL AND pPath IS NULL THEN
+  -- A new file, or one that changes its directory or its name, is a write into
+  -- the directory it goes to. A file written where it lies asks nothing more,
+  -- and without a path it stays where its parent is, whatever path it was made with.
+  IF pPath IS NOT NULL THEN
+    vTarget := pPath;
+  ELSIF pId IS NOT NULL THEN
     pRoot := null;
     pParent := null;
   ELSE
-    IF pPath IS NOT NULL THEN
-      vTarget := concat('/', array_to_string(path_to_array(pPath), '/'));
-    ELSE
-      vTarget := CollectFilePath(coalesce(pParent, pRoot));
-    END IF;
+    vTarget := CollectFilePath(coalesce(pParent, pRoot));
+  END IF;
 
-    SELECT CollectFilePath(parent) INTO vCurrent FROM db.file WHERE id = pId;
-
-    IF vTarget IS DISTINCT FROM vCurrent AND NOT CheckFilePath(vTarget) THEN
-      PERFORM AccessDenied();
-    END IF;
+  IF NOT CheckFileMove(pId, vTarget, pName) THEN
+    PERFORM AccessDenied();
   END IF;
 
   -- The root follows from the parent (NewFile, EditFile).

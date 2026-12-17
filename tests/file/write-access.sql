@@ -35,10 +35,10 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
 
 -- /file/set
-CREATE FUNCTION file_test.put(pPerson text, pPath text, pName text, pData text DEFAULT 'new', pId uuid DEFAULT null, pMask int DEFAULT null) RETURNS text
+CREATE FUNCTION file_test.put(pPerson text, pPath text, pName text, pData text DEFAULT 'new', pId uuid DEFAULT null, pMask int DEFAULT null, pType text DEFAULT '-') RETURNS text
 AS $$
-  SELECT file_test.run(pPerson, format('SELECT api.set_file(%L, ''-'', %L, null, null, null, null, %L, %L, null, null, encode(%L, ''base64''))',
-                                       pId, pMask, pName, pPath, pData));
+  SELECT file_test.run(pPerson, format('SELECT api.set_file(%L, %L, %L, null, null, null, null, %L, %L, null, null, encode(%L, ''base64''))',
+                                       pId, pType, pMask, pName, pPath, pData));
 $$ LANGUAGE sql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
 
 -- /object/file/set
@@ -70,22 +70,44 @@ CREATE FUNCTION file_test.hand_over(pThing text, pPerson text) RETURNS void
 AS $$ UPDATE db.object SET owner = (SELECT id FROM file_test.person WHERE code = pPerson) WHERE id = (SELECT id FROM file_test.thing WHERE code = pThing) $$
 LANGUAGE sql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
 
--- Two bare objects: one of "other", which "colleague" may write too, and one of "owner".
+-- The two halves of the folder of a thing.
+CREATE FUNCTION file_test.class_dir(pThing text) RETURNS text
+AS $$ SELECT concat('/', GetClassCode(GetObjectClass(id)), '/') FROM file_test.thing WHERE code = pThing $$
+LANGUAGE sql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
+
+CREATE FUNCTION file_test.thing_id(pThing text) RETURNS text
+AS $$ SELECT id::text FROM file_test.thing WHERE code = pThing $$
+LANGUAGE sql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
+
+-- Give a directory to a person, as if that person had been the first to make it.
+CREATE FUNCTION file_test.own(pFile text, pPerson text) RETURNS void
+AS $$ UPDATE db.file SET owner = (SELECT id FROM file_test.person WHERE code = pPerson) WHERE id = FindFile(pFile) $$
+LANGUAGE sql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
+
+-- Put a top-level directory out of the way, as if it had never been made.
+CREATE FUNCTION file_test.aside(pDir text, pTo text) RETURNS void
+AS $$
+  UPDATE db.file SET path = pTo || path WHERE path LIKE pDir || '%';
+  UPDATE db.file SET name = pTo WHERE parent IS NULL AND name = trim(BOTH '/' FROM pDir);
+$$ LANGUAGE sql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
+
+-- Three bare objects: one of "other", which "colleague" may write too, and two
+-- of "owner", the second of which never gets a folder.
 SELECT SessionIn(session, 'file test', '127.0.0.1') FROM file_test.person WHERE code = 'admin';
 
 WITH t AS (
   SELECT t.id FROM db.type t INNER JOIN db.class_tree c ON c.id = t.class WHERE NOT c.abstract ORDER BY c.level DESC, t.id LIMIT 1
 ), o AS (
-  INSERT INTO db.object (id, type) SELECT gen_random_uuid(), t.id FROM t, generate_series(1, 2) RETURNING id
+  INSERT INTO db.object (id, type) SELECT gen_random_uuid(), t.id FROM t, generate_series(1, 3) RETURNING id
 )
-INSERT INTO file_test.thing SELECT (ARRAY['others', 'owners'])[row_number() OVER ()], id FROM o;
+INSERT INTO file_test.thing SELECT (ARRAY['others', 'owners', 'bare'])[row_number() OVER ()], id FROM o;
 
-SELECT file_test.hand_over('others', 'other'), file_test.hand_over('owners', 'owner');
+SELECT file_test.hand_over('others', 'other'), file_test.hand_over('owners', 'owner'), file_test.hand_over('bare', 'owner');
 
 DELETE FROM db.aou WHERE object IN (SELECT id FROM file_test.thing);
 SELECT chmodo(t.id, B'000111', p.id)
   FROM file_test.thing t INNER JOIN file_test.person p
-    ON (t.code, p.code) IN (('others', 'other'), ('others', 'colleague'), ('others', 'admin'), ('owners', 'owner'));
+    ON (t.code, p.code) IN (('others', 'other'), ('others', 'colleague'), ('others', 'admin'), ('owners', 'owner'), ('bare', 'owner'));
 
 GRANT USAGE ON SCHEMA file_test TO daemon;
 GRANT SELECT ON ALL TABLES IN SCHEMA file_test TO daemon;
@@ -130,6 +152,66 @@ SELECT is(put('other', 'public/file-test', 'new.txt'), 'ERR-400-001', 'whatever 
 SELECT is(attach('other', 'others', null, 'new.txt', '/public/file-test/', 'new'), 'ERR-400-001', 'nor through an object');
 SELECT is(attach('admin', 'others', null, 'root.txt', '/public/file-test/', 'new'), 'OK', 'an administrator does, through an object');
 SELECT is(file_test.root('/public/file-test/root.txt'), 'public', 'the root is that of the directory');
+
+-- The folder of an object goes by the right to the object alone. First, while
+-- the directory of the class does not exist.
+
+SELECT aside(class_dir('others'), 'file-test-before');
+SELECT is(put('other', folder('bare'), 'photo.png'), 'ERR-400-001', 'no class directory: no file in the folder of an object of another user');
+SELECT is(put('other', folder('bare') || 'sub/', 'photo.png'), 'ERR-400-001', 'nor below it');
+SELECT is(put('other', class_dir('bare'), thing_id('bare'), null, null, null, 'd'), 'ERR-400-001', 'nor the folder itself');
+SELECT is(attach('other', 'others', null, 'photo.png', folder('bare'), 'new'), 'ERR-400-001', 'nor through an object of one''s own');
+SELECT is(put('other', '/file-test-tree/' || thing_id('bare') || '/', 'photo.png'), 'OK', 'a directory named as an object, in another tree');
+SELECT is(put('other', null, trim(BOTH '/' FROM class_dir('bare')), null, file_test.file('/file-test-tree')), 'ERR-400-001', 'the tree does not become the directory of the class');
+SELECT is(put('other', '//', trim(BOTH '/' FROM class_dir('bare')), null, file_test.file('/file-test-tree')), 'ERR-400-001', 'whatever the spelling of the path');
+SELECT is(file_test.file(class_dir('bare')), null, 'and no directory is left behind');
+
+SELECT is(put('colleague', folder('others'), 'plain.txt'), 'OK', 'no class directory: a file goes to the folder of an object one may write');
+SELECT aside(class_dir('others'), 'file-test-colleague');
+SELECT is(attach('other', 'others', null, 'first.png', '~/', 'one'), 'OK', 'and an attachment to the folder of its object');
+
+-- The directory of the class was made by "other".
+
+SELECT is(put('other', folder('bare'), 'photo.png'), 'ERR-400-001', 'own class directory: no file in the folder of an object of another user');
+SELECT is(put('other', class_dir('bare'), thing_id('bare'), null, null, null, 'd'), 'ERR-400-001', 'nor the folder itself');
+SELECT is(attach('owner', 'owners', null, 'first.png', '~/', 'one'), 'OK', 'the owner of an object makes its folder');
+SELECT is(put('other', null, 'file-test-moved', null, file_test.file(class_dir('owners'))), 'ERR-400-001', 'the directory of the class is not renamed over the folders in it');
+SELECT ok(file_test.file(folder('owners') || 'first.png') IS NOT NULL, 'they stay where they were');
+
+-- It belongs to neither user.
+
+SELECT own(class_dir('others'), 'admin');
+SELECT is(put('other', folder('bare'), 'photo.png'), 'ERR-400-001', 'class directory of another user: no file in the folder');
+SELECT is(put('other', class_dir('bare'), thing_id('bare'), null, null, null, 'd'), 'ERR-400-001', 'no directory named as the object');
+SELECT is(put('other', class_dir('bare'), thing_id('bare')), 'ERR-400-001', 'no file named so');
+SELECT is(attach('other', 'others', null, thing_id('bare'), class_dir('bare'), 'new'), 'ERR-400-001', 'nor an attachment');
+SELECT is(put('other', class_dir('bare'), 'mine', null, null, null, 'd'), 'OK', 'a directory with a name of its own');
+SELECT is(put('other', null, thing_id('bare'), null, file_test.file(class_dir('bare') || 'mine')), 'ERR-400-001', 'is not renamed to the object');
+SELECT is(put('other', '//', thing_id('bare'), null, file_test.file(class_dir('bare') || 'mine')), 'ERR-400-001', 'whatever the spelling of the path');
+SELECT is(put('other', class_dir('bare'), thing_id('bare'), null, file_test.file('/file-test-tree/' || thing_id('bare'))), 'ERR-400-001', 'nor is one moved there');
+SELECT is(attach('other', 'others', null, 'mine.txt', class_dir('others'), 'new'), 'OK', 'an attachment with a name of its own');
+SELECT is(attach('other', 'others', file_test.file(class_dir('others') || 'mine.txt'), thing_id('bare'), null), 'ERR-400-001', 'is not renamed to the object');
+SELECT is(attach('other', 'others', file_test.file(class_dir('others') || 'mine.txt'), 'renamed.txt', null), 'OK', 'and takes another name');
+SELECT is(file_test.file(folder('bare')), null, 'the object has no folder');
+SELECT is(put('owner', class_dir('bare'), thing_id('bare'), null, null, null, 'd'), 'OK', 'its owner makes it');
+
+-- The folder belongs to a user who has no right to the object, as after the
+-- object was handed over.
+
+SELECT is(put('owner', folder('owners') || 'sub/', 'deep.txt'), 'OK', 'a directory in the folder');
+SELECT own(folder('owners'), 'other'), own(folder('owners') || 'sub', 'other');
+SELECT is(put('other', folder('owners'), 'new.txt'), 'ERR-400-001', 'the owner of the folder alone puts no file in it');
+SELECT is(put('other', folder('owners') || 'sub/', 'new.txt'), 'ERR-400-001', 'nor below it');
+SELECT is(put('other', null, 'file-test-taken', null, file_test.file(folder('owners'))), 'ERR-400-001', 'nor renames it');
+SELECT is(put('other', '/file-test/', 'taken', null, file_test.file(folder('owners'))), 'ERR-400-001', 'nor moves it');
+SELECT own(folder('bare'), 'other');
+SELECT is(put('other', null, 'file-test-taken', null, file_test.file(folder('bare'))), 'ERR-400-001', 'an empty one neither');
+SELECT is(put('other', '/file-test/', 'taken', null, file_test.file(folder('owners') || 'sub')), 'ERR-400-001', 'nor takes a directory out of it');
+SELECT is(put('owner', folder('owners'), 'new.txt'), 'OK', 'whoever may write the object puts a file there');
+SELECT is(put('owner', folder('owners') || 'sub/', 'new.txt'), 'OK', 'and below');
+SELECT is(attach('owner', 'owners', null, 'photo.png', '~/', 'one'), 'OK', 'and attaches one');
+SELECT is(attach('owner', 'owners', file_test.file(folder('owners') || 'photo.png'), 'picture.png', null), 'OK', 'and renames it');
+SELECT is(put('admin', folder('owners'), 'admin.txt'), 'OK', 'an administrator passes');
 
 -- A new attachment.
 

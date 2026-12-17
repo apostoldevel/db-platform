@@ -822,29 +822,73 @@ $$ LANGUAGE plpgsql STABLE
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- CheckObjectFolder -----------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Check whether the current session may write into the object folder a path lies in.
+ *
+ * The folder of an object is /<class>/<object>/: the folder itself, whatever
+ * the type of the entry, and everything below it. It belongs to the object, so
+ * the right to the object is the only one that counts: neither the mask nor
+ * the owner of the folder or of the class directory, nor the fact that one of
+ * them does not exist yet. The kernel, an administrator and the bot apibot pass.
+ *
+ * @param {text} pPath - Full path of an entry, its name included
+ * @param {uuid} pObject - Object the entry is being attached to: the caller has checked the right to it
+ * @return {boolean} - TRUE if the session may write there, FALSE if not, NULL when the path lies in no object folder
+ * @see CheckFilePath, CheckFileMove, CheckObjectAccess
+ * @since 1.2.61
+ */
+CREATE OR REPLACE FUNCTION CheckObjectFolder (
+  pPath      text,
+  pObject    uuid DEFAULT null
+) RETURNS    boolean
+AS $$
+DECLARE
+  arPath     text[];
+  uObject    uuid;
+BEGIN
+  arPath := path_to_array(pPath);
+
+  IF arPath[2] ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN
+    uObject := arPath[2]::uuid;
+    IF arPath[1] = GetClassCode(GetObjectClass(uObject)) THEN
+      RETURN session_user = 'kernel' OR IsAdminOrBot()
+          OR coalesce(uObject = pObject, false)
+          OR coalesce(CheckObjectAccess(uObject, B'010') AND CheckObjectArea(uObject), false);
+    END IF;
+  END IF;
+
+  RETURN null;
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- CheckFilePath ---------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
- * @brief Check whether the current session may place an entry in the directory pPath.
+ * @brief Check whether the current session may place the entry pName in the directory pPath.
  *
- * The deepest directory of the path that exists decides. A top-level one is
- * open to every session, for a file and for a new directory in it, and so is a
- * tree that does not exist yet; any other must carry the write bit for the
- * session (CheckFileAccess, its bypasses included).
- *
- * The folder of an object, /<class>/<object>/, with everything below it, is
- * open to a session that may write the object; for anyone else the write bit
- * is asked of the class directory too, while the folder does not exist. The "public" root is governed by
- * CheckFilePublish on top of this.
+ * In the folder of an object, the folder itself included, the right to the
+ * object decides alone (CheckObjectFolder). Elsewhere the deepest directory of
+ * the path that exists decides: a top-level one is open to every session, for
+ * a file and for a new directory in it, and so is a tree that does not exist
+ * yet; any other must carry the write bit for the session (CheckFileAccess,
+ * its bypasses included). The "public" root is governed by CheckFilePublish on
+ * top of this.
  *
  * @param {text} pPath - Directory path; its missing segments would be created
+ * @param {text} pName - Name the entry would have in the directory
  * @param {uuid} pObject - Object the entry is being attached to: its folder is open, the caller has checked the object
  * @return {boolean} - TRUE if the entry may be placed there
- * @see CheckFileAccess, CheckFilePublish, NewFilePath
+ * @see CheckObjectFolder, CheckFileMove, CheckFileAccess, CheckFilePublish, NewFilePath
  * @since 1.2.61
  */
 CREATE OR REPLACE FUNCTION CheckFilePath (
   pPath      text,
+  pName      text,
   pObject    uuid DEFAULT null
 ) RETURNS    boolean
 AS $$
@@ -852,27 +896,17 @@ DECLARE
   arPath     text[];
   uId        uuid;
   uNext      uuid;
-  uObject    uuid;
-  bForeign   boolean := false;
+  bFolder    boolean;
   nDepth     integer := 0;
 BEGIN
+  bFolder := CheckObjectFolder(concat(pPath, '/', pName), pObject);
+  IF bFolder IS NOT NULL THEN
+    RETURN bFolder;
+  END IF;
+
   arPath := path_to_array(pPath);
 
-  IF coalesce(array_length(arPath, 1), 0) < 2 THEN
-    RETURN true;
-  END IF;
-
-  IF arPath[2] ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN
-    uObject := arPath[2]::uuid;
-    IF arPath[1] = GetClassCode(GetObjectClass(uObject)) THEN
-      IF uObject = pObject OR (CheckObjectAccess(uObject, B'010') AND CheckObjectArea(uObject)) THEN
-        RETURN true;
-      END IF;
-      bForeign := true;
-    END IF;
-  END IF;
-
-  FOR i IN 1..array_length(arPath, 1)
+  FOR i IN 1..coalesce(array_length(arPath, 1), 0)
   LOOP
     uNext := GetFile(uId, arPath[i]);
     EXIT WHEN uNext IS NULL;
@@ -880,7 +914,72 @@ BEGIN
     nDepth := i;
   END LOOP;
 
-  RETURN nDepth = 0 OR (nDepth = 1 AND NOT bForeign) OR CheckFileAccess(uId, B'010');
+  RETURN nDepth < 2 OR CheckFileAccess(uId, B'010');
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- CheckFileMove ---------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Check whether the current session may give an entry another directory or another name.
+ *
+ * An entry that keeps both is not moved and passes. Otherwise the new place is
+ * asked as for a new entry (CheckFilePath), and an object folder, or an entry
+ * in it, leaves its place only by the right to the object. A directory carries
+ * its entries along: an object folder directly in it is asked the same way,
+ * where it lies and where it would lie. The right to write the entry itself is
+ * the caller's to check.
+ *
+ * @param {uuid} pId - Entry to move or rename
+ * @param {text} pPath - New directory path (NULL keeps the current one)
+ * @param {text} pName - New name (NULL keeps the current one)
+ * @param {uuid} pObject - Object the entry is attached to: its folder is open, the caller has checked the object
+ * @return {boolean} - TRUE if the entry may be moved
+ * @see CheckFilePath, CheckObjectFolder
+ * @since 1.2.61
+ */
+CREATE OR REPLACE FUNCTION CheckFileMove (
+  pId        uuid,
+  pPath      text,
+  pName      text,
+  pObject    uuid DEFAULT null
+) RETURNS    boolean
+AS $$
+DECLARE
+  vName      text;
+  vPath      text;
+  vSource    text;
+  vTarget    text;
+BEGIN
+  SELECT name, CollectFilePath(parent) INTO vName, vPath FROM db.file WHERE id = pId;
+  IF NOT FOUND THEN
+    RETURN CheckFilePath(pPath, pName, pObject);
+  END IF;
+
+  IF pPath IS NULL THEN
+    pPath := vPath;
+  ELSE
+    pPath := concat('/', array_to_string(path_to_array(pPath), '/'));
+  END IF;
+  pName := coalesce(pName, vName);
+
+  IF pPath = vPath AND pName = vName THEN
+    RETURN true;
+  END IF;
+
+  vSource := concat(vPath, '/', vName);
+  vTarget := concat(pPath, '/', pName);
+
+  RETURN CheckFilePath(pPath, pName, pObject)
+     AND coalesce(CheckObjectFolder(vSource, pObject), true)
+     AND NOT EXISTS (
+       SELECT FROM db.file
+        WHERE parent = pId
+          AND NOT (coalesce(CheckObjectFolder(concat(vSource, '/', name), pObject), true)
+               AND coalesce(CheckObjectFolder(concat(vTarget, '/', name), pObject), true)));
 END;
 $$ LANGUAGE plpgsql STABLE
    SECURITY DEFINER

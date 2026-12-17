@@ -1753,7 +1753,7 @@ $$ LANGUAGE plpgsql STABLE
  * @param {text} pDone - Callback on success
  * @param {text} pFail - Callback on failure
  * @return {uuid} - File identifier
- * @throws AccessDenied - When an existing file (given as pFile, or found at pPath/pName) is attached and the session may not read it (CheckFileAccess — a pFile nothing carries refuses the same way, except for the bypasses, which still hit the foreign key); when a new file goes to a directory that is neither the object's folder nor writable (CheckFilePath)
+ * @throws AccessDenied - When an existing file (given as pFile, or found at pPath/pName) is attached and the session may not read it (CheckFileAccess — a pFile nothing carries refuses the same way, except for the bypasses, which still hit the foreign key); when a new file goes to a directory the session may not write, or to the folder of another object it may not write (CheckFilePath)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION NewObjectFile (
@@ -1815,7 +1815,7 @@ BEGIN
     END IF;
 
     IF pFile IS NULL THEN
-      IF NOT CheckFilePath(pPath, pObject) THEN
+      IF NOT CheckFilePath(pPath, pName, pObject) THEN
         PERFORM AccessDenied();
       END IF;
 
@@ -1856,7 +1856,7 @@ $$ LANGUAGE plpgsql
  * @param {text} pMime - New MIME type
  * @return {void}
  * @throws NotFound - When file cannot be resolved
- * @throws AccessDenied - When the call would change a file the session may not write through this object (CheckObjectFileWrite)
+ * @throws AccessDenied - When the call would change a file the session may not write through this object (CheckObjectFileWrite), or give it a name the session may not place in its directory (CheckFileMove)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION EditObjectFile (
@@ -1887,6 +1887,10 @@ BEGIN
   END IF;
 
   IF CheckObjectFileWrite(pObject, pFile) THEN
+    IF NOT CheckFileMove(pFile, null, pName, pObject) THEN
+      PERFORM AccessDenied();
+    END IF;
+
     PERFORM EditFile(pFile, null, null, pName, null, null, null, pSize, pDate, pData, pMime, pText, pHash);
   ELSE
     -- Attaching again a file that is only readable is no write, as long as
