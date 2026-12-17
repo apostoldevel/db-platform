@@ -33,6 +33,12 @@ AS
 
 GRANT SELECT ON api.comment TO administrator;
 
+-- The view holds the comments of every object; the right to the object is asked
+-- for by the functions below. The default privileges of schema api grant every
+-- new view to apibot as well (kernel/schema.sql, kernel/api.sql): that role reads
+-- the comments through the functions, not the view.
+REVOKE ALL ON api.comment FROM apibot;
+
 --------------------------------------------------------------------------------
 -- FUNCTION api.comment --------------------------------------------------------
 --------------------------------------------------------------------------------

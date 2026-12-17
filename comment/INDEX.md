@@ -36,7 +36,7 @@ Hierarchical comment system for objects. Supports threaded replies via parent/ch
 | View | Description |
 |------|-------------|
 | `Comment` (kernel) | Recursive tree with full object/entity/class/type metadata + owner profile (username, name, email, phone, picture, verified flags) |
-| `api.comment` | Recursive CTE tree with hierarchical `sortlist` and `Index` string, sorted by priority DESC. The author's contacts (`username`, `email`, `email_verified`, `phone`, `phone_verified`) are NULL except to an administrator and to the author himself |
+| `api.comment` | Recursive CTE tree with hierarchical `sortlist` and `Index` string, sorted by priority DESC. The author's contacts (`username`, `email`, `email_verified`, `phone`, `phone_verified`) are NULL except to an administrator and to the author himself. Granted to `administrator`; the role `apibot` reads through the `api.*` functions only |
 
 ## Functions (kernel schema) — 5
 

@@ -104,6 +104,26 @@ AS $$
   SELECT comment_test.ask(pPerson, format('SELECT concat_ws('' '', coalesce(username, ''-''), coalesce(email, ''-''), coalesce(phone, ''-''), coalesce(email_verified::text, ''-''), coalesce(phone_verified::text, ''-''), coalesce(name, ''-'')) FROM api.get_comment(%L)', pId));
 $$ LANGUAGE sql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
 
+-- A query made for a person with the rights of the calling role itself: the one
+-- value (the word null for none), or the text of the refusal.
+CREATE FUNCTION comment_test.call(pPerson text, pQuery text) RETURNS text
+AS $$
+DECLARE
+  vResult  text;
+BEGIN
+  PERFORM comment_test.ask(pPerson, 'SELECT 1');
+  EXECUTE pQuery INTO vResult;
+  RETURN coalesce(vResult, 'null');
+EXCEPTION WHEN others THEN
+  RETURN SQLERRM;
+END;
+$$ LANGUAGE plpgsql;
+
+-- The texts of the rows a function returns to a person, called by the role itself.
+CREATE FUNCTION comment_test.called(pPerson text, pCall text) RETURNS text
+AS $$ SELECT comment_test.call(pPerson, format('SELECT coalesce(string_agg(text, '', '' ORDER BY text), ''none'') FROM %s WHERE text LIKE ''note %%''', pCall)) $$
+LANGUAGE sql;
+
 -- Give the right to read an object, and no other right to anybody else.
 CREATE FUNCTION comment_test.readers(pThing text, pPersons text[]) RETURNS void
 AS $$
@@ -131,8 +151,8 @@ SELECT o.id, o.entity, o.class, o.type, GetArea('system') FROM db.object o INNER
 SELECT comment_test.readers('first', ARRAY['owner', 'reader', 'frozen', 'apibot']), comment_test.readers('second', ARRAY['owner', 'reader']),
        comment_test.readers('private', ARRAY['owner']), comment_test.readers('away', ARRAY['reader']);
 
-GRANT USAGE ON SCHEMA comment_test TO daemon;
-GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA comment_test TO daemon;
+GRANT USAGE ON SCHEMA comment_test TO daemon, apibot;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA comment_test TO daemon, apibot;
 
 RESET SESSION AUTHORIZATION;
 SELECT format('GRANT TEMPORARY ON DATABASE %I TO daemon', current_database()) \gexec
@@ -294,6 +314,52 @@ SELECT is(drop('admin', note('note frozen')), 'OK', 'an administrator does');
 SELECT is(add('apibot', 'first', 'note apibot'), 'OK', 'the bot writes, read-only as it is');
 SELECT is(change('apibot', note('note apibot'), 'note apibot 2'), 'OK', 'changes');
 SELECT is(drop('apibot', note('note apibot 2')), 'OK', 'and deletes');
+
+-- The role apibot reads the comments through the functions, not the view. The
+-- calls are made by that role; pgTAP belongs to daemon, so the answers are
+-- compared after them.
+
+SELECT thing('first') AS first, note('note owner') AS note \gset
+
+RESET SESSION AUTHORIZATION;
+SET SESSION AUTHORIZATION apibot;
+
+SELECT call('reader', 'SELECT concat_ws('' '', session_user, current_user)') AS role,
+       call('reader', 'SELECT count(*) FROM api.comment') AS view_reader,
+       call('admin', 'SELECT count(*) FROM api.comment') AS view_admin,
+       call('reader', 'SELECT count(id) FROM api.comment') AS view_column,
+       called('reader', format('api.comment(%L)', :'first')) AS object_reader,
+       called('stranger', format('api.comment(%L)', :'first')) AS object_stranger,
+       called('reader', format('api.get_comment(%L)', :'note')) AS get_reader,
+       called('stranger', format('api.get_comment(%L)', :'note')) AS get_stranger,
+       called('reader', format('api.list_comment(null, %L)', jsonb_build_object('object', :'first'))) AS list_reader,
+       called('stranger', format('api.list_comment(null, %L)', jsonb_build_object('object', :'first'))) AS list_stranger,
+       call('reader', format('SELECT * FROM api.count_comment(null, %L)', jsonb_build_object('object', :'first'))) AS count_reader,
+       call('stranger', format('SELECT * FROM api.count_comment(null, %L)', jsonb_build_object('object', :'first'))) AS count_stranger,
+       call('reader', format('SELECT r::jsonb->>''text'' FROM rest.comment(''/comment/get'', %L) r', jsonb_build_object('id', :'note'))) AS rest_reader,
+       call('reader', format('SELECT text FROM api.set_comment(null, null, %L, 0, ''note by role'')', :'first')) AS set_reader,
+       call('reader', 'SELECT has_table_privilege(''administrator'', ''api.comment'', ''SELECT'')') AS administrator
+\gset bot_
+
+RESET SESSION AUTHORIZATION;
+SET SESSION AUTHORIZATION daemon;
+
+SELECT is(:'bot_role'::text, 'apibot apibot', 'the calls are made by the role apibot');
+SELECT is(:'bot_view_reader'::text, 'permission denied for view comment', 'the view is closed to it');
+SELECT is(:'bot_view_admin'::text, 'permission denied for view comment', 'in the session of an administrator too');
+SELECT is(:'bot_view_column'::text, 'permission denied for view comment', 'one column of it as well');
+SELECT is(:'bot_object_reader'::text, 'note admin, note owner, note reader, note reply', 'the comments of an object, to a reader of it');
+SELECT is(:'bot_object_stranger'::text, 'none', 'and none to anyone else');
+SELECT is(:'bot_get_reader'::text, 'note owner', 'one comment, to a reader of the object');
+SELECT is(:'bot_get_stranger'::text, 'none', 'and none to anyone else');
+SELECT is(:'bot_list_reader'::text, 'note admin, note owner, note reader, note reply', 'the list, to a reader of the object');
+SELECT is(:'bot_list_stranger'::text, 'none', 'and none to anyone else');
+SELECT is(:'bot_count_reader'::text, '4', 'the count, to a reader of the object');
+SELECT is(:'bot_count_stranger'::text, '0', 'and nothing to anyone else');
+SELECT is(:'bot_rest_reader'::text, 'note owner', '/comment/get');
+SELECT is(:'bot_set_reader'::text, 'note by role', 'a new comment is returned');
+SELECT is(drop('reader', note('note by role')), 'OK', 'and deleted by its author');
+SELECT is(:'bot_administrator'::text, 'true', 'the role administrator reads the view');
 
 -- An author who may no longer read the object.
 
