@@ -67,8 +67,10 @@ AS $$ SELECT r.name FROM db.file f INNER JOIN db.file r ON r.id = f.root WHERE f
 LANGUAGE sql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
 
 CREATE FUNCTION file_test.hand_over(pThing text, pPerson text) RETURNS void
-AS $$ UPDATE db.object SET owner = (SELECT id FROM file_test.person WHERE code = pPerson) WHERE id = (SELECT id FROM file_test.thing WHERE code = pThing) $$
-LANGUAGE sql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
+AS $$
+  SELECT SessionIn(session, 'file test', '127.0.0.1') FROM file_test.person WHERE code = 'admin';
+  UPDATE db.object SET owner = (SELECT id FROM file_test.person WHERE code = pPerson) WHERE id = (SELECT id FROM file_test.thing WHERE code = pThing);
+$$ LANGUAGE sql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
 
 -- The two halves of the folder of a thing.
 CREATE FUNCTION file_test.class_dir(pThing text) RETURNS text
@@ -84,6 +86,14 @@ CREATE FUNCTION file_test.own(pFile text, pPerson text) RETURNS void
 AS $$ UPDATE db.file SET owner = (SELECT id FROM file_test.person WHERE code = pPerson) WHERE id = FindFile(pFile) $$
 LANGUAGE sql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
 
+-- Give the only right to an object to a person.
+CREATE FUNCTION file_test.grant_only(pThing text, pPerson text) RETURNS void
+AS $$
+  DELETE FROM db.aou WHERE object = (SELECT id FROM file_test.thing WHERE code = pThing);
+  INSERT INTO db.aou (object, userid, deny, allow)
+  SELECT t.id, p.id, B'000', B'111' FROM file_test.thing t, file_test.person p WHERE t.code = pThing AND p.code = pPerson;
+$$ LANGUAGE sql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
+
 -- Put a top-level directory out of the way, as if it had never been made.
 CREATE FUNCTION file_test.aside(pDir text, pTo text) RETURNS void
 AS $$
@@ -91,23 +101,24 @@ AS $$
   UPDATE db.file SET name = pTo WHERE parent IS NULL AND name = trim(BOTH '/' FROM pDir);
 $$ LANGUAGE sql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
 
--- Three bare objects: one of "other", which "colleague" may write too, and two
--- of "owner", the second of which never gets a folder.
+-- Four bare objects: one of "other", which "colleague" may write too, two of
+-- "owner", the second of which never gets a folder, and one that "other" makes
+-- and hands over to "owner".
 SELECT SessionIn(session, 'file test', '127.0.0.1') FROM file_test.person WHERE code = 'admin';
 
 WITH t AS (
   SELECT t.id FROM db.type t INNER JOIN db.class_tree c ON c.id = t.class WHERE NOT c.abstract ORDER BY c.level DESC, t.id LIMIT 1
 ), o AS (
-  INSERT INTO db.object (id, type) SELECT gen_random_uuid(), t.id FROM t, generate_series(1, 3) RETURNING id
+  INSERT INTO db.object (id, type) SELECT gen_random_uuid(), t.id FROM t, generate_series(1, 4) RETURNING id
 )
-INSERT INTO file_test.thing SELECT (ARRAY['others', 'owners', 'bare'])[row_number() OVER ()], id FROM o;
+INSERT INTO file_test.thing SELECT (ARRAY['others', 'owners', 'bare', 'handed'])[row_number() OVER ()], id FROM o;
 
-SELECT file_test.hand_over('others', 'other'), file_test.hand_over('owners', 'owner'), file_test.hand_over('bare', 'owner');
+SELECT file_test.hand_over('others', 'other'), file_test.hand_over('owners', 'owner'), file_test.hand_over('bare', 'owner'), file_test.hand_over('handed', 'other');
 
 DELETE FROM db.aou WHERE object IN (SELECT id FROM file_test.thing);
 SELECT chmodo(t.id, B'000111', p.id)
   FROM file_test.thing t INNER JOIN file_test.person p
-    ON (t.code, p.code) IN (('others', 'other'), ('others', 'colleague'), ('others', 'admin'), ('owners', 'owner'), ('bare', 'owner'));
+    ON (t.code, p.code) IN (('others', 'other'), ('others', 'colleague'), ('others', 'admin'), ('owners', 'owner'), ('bare', 'owner'), ('handed', 'other'), ('handed', 'admin'));
 
 GRANT USAGE ON SCHEMA file_test TO daemon;
 GRANT SELECT ON ALL TABLES IN SCHEMA file_test TO daemon;
@@ -251,6 +262,37 @@ SELECT is(run('other', format('SELECT api.delete_object_file(%L, %L, null)', (SE
           'OK', 'and detached');
 SELECT ok(NOT attached('others', file_test.file('/public/file-test/public.txt')), 'the attachment is gone');
 SELECT is(file_test.body('/public/file-test/public.txt'), 'original', 'the published file stays');
+
+-- The files a user left in the folder of an object that is another user's now:
+-- still the owner of the files, with the write bit on them, but without the
+-- right to the object.
+
+SELECT is(attach('other', 'handed', null, 'a.txt', '~/', 'one'), 'OK', 'a file is attached to an object');
+SELECT is(put('other', folder('handed'), 'free.txt', 'one'), 'OK', 'and another lies in its folder unattached');
+SELECT is(put('other', folder('handed') || 'sub/', 'deep.txt', 'one'), 'OK', 'and one more below it');
+SELECT is(put('other', folder('handed'), 'a.txt', 'two'), 'OK', 'as long as the object may be written, so may the files');
+SELECT hand_over('handed', 'owner'), grant_only('handed', 'owner');
+
+SELECT is(put('other', folder('handed'), 'a.txt', 'changed'), 'ERR-400-001', 'the object is handed over: its attachment is not replaced by path');
+SELECT is(put('other', null, 'a.txt', 'changed', file_test.file(folder('handed') || 'a.txt')), 'ERR-400-001', 'nor by id');
+SELECT is(put('other', folder('handed'), 'free.txt', 'changed'), 'ERR-400-001', 'nor is the unattached file');
+SELECT is(put('other', folder('handed') || 'sub/', 'deep.txt', 'changed'), 'ERR-400-001', 'nor the one below');
+SELECT is(attach('other', 'others', file_test.file(folder('handed') || 'a.txt'), null, null), 'OK', 'the file is attached to another object');
+SELECT is(attach('other', 'others', file_test.file(folder('handed') || 'a.txt'), 'a.txt', null, 'changed'), 'ERR-400-001', 'and not replaced through it');
+SELECT is(file_test.body(folder('handed') || 'a.txt'), 'two', 'the content stays');
+SELECT is(attach('other', 'others', file_test.file(folder('handed') || 'free.txt'), null, null), 'OK', 'the unattached file too');
+SELECT is(attach('other', 'others', file_test.file(folder('handed') || 'free.txt'), null, null, null, -1), 'OK', 'and detached');
+SELECT is(file_test.body(folder('handed') || 'free.txt'), 'one', 'it is not deleted with the attachment');
+SELECT is(run('other', format('SELECT api.delete_file(%L)', file_test.file(folder('handed') || 'a.txt'))), 'ERR-400-001', 'the attachment is not deleted');
+SELECT is(run('other', format('SELECT api.delete_file(%L)', file_test.file(folder('handed') || 'free.txt'))), 'ERR-400-001', 'nor the unattached file');
+SELECT is(run('other', format('SELECT api.delete_file(%L)', file_test.file(folder('handed') || 'sub/deep.txt'))), 'ERR-400-001', 'nor the one below');
+SELECT ok(file_test.file(folder('handed') || 'free.txt') IS NOT NULL AND file_test.file(folder('handed') || 'sub/deep.txt') IS NOT NULL, 'both stay');
+
+SELECT is(attach('other', 'others', file_test.file(folder('handed') || 'a.txt'), null, null, null, -1), 'OK', 'the other object lets the file go');
+SELECT is(attach('owner', 'handed', null, 'a.txt', '~/', 'three'), 'OK', 'the new owner of the object replaces the attachment');
+SELECT is(file_test.body(folder('handed') || 'a.txt'), 'three', 'with the new content');
+SELECT is(attach('owner', 'handed', null, 'a.txt', '~/', null, -1), 'OK', 'and removes it');
+SELECT is(file_test.file(folder('handed') || 'a.txt'), null, 'the file goes with the attachment');
 
 -- An object that changed its owner keeps its files usable.
 
