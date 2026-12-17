@@ -4,7 +4,7 @@
 
 Structured event logging system with three-axis filtering: **scope** (subsystem) × **code** (event type) × **category** (entity class).
 
-Stores typed events (Message/Warning/Error/Debug) with user, session, scope, and optional object reference. Sends `pg_notify` on insert for real-time log monitoring.
+Stores typed events (Message/Warning/Error/Debug) with user, session, scope, and optional object reference. Sends `pg_notify` on insert when a subscription can receive the row.
 
 ## Dependencies
 

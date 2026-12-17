@@ -80,14 +80,19 @@ CREATE TRIGGER t_log_insert
 --------------------------------------------------------------------------------
 
 /**
- * @brief Broadcast a pg_notify event after a log row is inserted.
+ * @brief Broadcast a log event when a subscription may receive it.
  * @return {trigger} - Unchanged NEW row (notification is a side effect)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION db.ft_log_after_insert()
 RETURNS trigger AS $$
 BEGIN
-  PERFORM notify.send('log', json_build_object('id', NEW.id, 'type', NEW.type, 'code', NEW.code, 'username', NEW.username, 'scope', NEW.scope, 'event', NEW.event, 'category', NEW.category)::text);
+  IF EXISTS (
+    SELECT 1 FROM db.listener l JOIN db.session s ON s.code = l.session
+     WHERE l.publisher = 'log' AND CanObserveLog(s.userid, NEW.username, l.renewed)
+  ) THEN
+    PERFORM notify.send('log', json_build_object('id', NEW.id, 'type', NEW.type, 'code', NEW.code, 'username', NEW.username, 'scope', NEW.scope, 'event', NEW.event, 'category', NEW.category)::text);
+  END IF;
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql

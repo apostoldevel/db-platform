@@ -115,9 +115,9 @@ BEGIN
     pParams := '{"type": "notify"}';
   END IF;
 
-  INSERT INTO db.listener (publisher, session, identity, filter, params)
-  VALUES (pPublisher, pSession, pIdentity, pFilter, pParams)
-  ON CONFLICT (publisher, session, identity) DO UPDATE SET filter = pFilter, params = pParams;
+  INSERT INTO db.listener (publisher, session, identity, filter, params, renewed)
+  VALUES (pPublisher, pSession, pIdentity, pFilter, pParams, clock_timestamp())
+  ON CONFLICT (publisher, session, identity) DO UPDATE SET filter = pFilter, params = pParams, renewed = clock_timestamp();
 END
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
@@ -167,7 +167,8 @@ BEGIN
 
   UPDATE db.listener
      SET filter = pFilter,
-         params = pParams
+         params = pParams,
+         renewed = clock_timestamp()
    WHERE publisher = pPublisher AND session = pSession AND identity = pIdentity;
 
   RETURN FOUND;
@@ -680,6 +681,28 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- FUNCTION CanObserveLog ------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Match a log row to a subscription owner or a recently renewed administrator.
+ * @param {uuid} pUserId - User of the subscribing session
+ * @param {text} pUsername - Log row username
+ * @param {timestamptz} pRenewed - Last subscription renewal
+ * @return {boolean}
+ */
+CREATE OR REPLACE FUNCTION CanObserveLog (
+  pUserId       uuid,
+  pUsername     text,
+  pRenewed      timestamptz
+) RETURNS       boolean
+AS $$
+  SELECT EXISTS (SELECT 1 FROM db.user WHERE id = pUserId AND username = pUsername)
+      OR (coalesce(pRenewed >= clock_timestamp() - interval '3 minutes', false) AND IsAdmin(pUserId));
+$$ LANGUAGE sql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- FUNCTION FilterListener -----------------------------------------------------
 --------------------------------------------------------------------------------
 /**
@@ -706,7 +729,6 @@ DECLARE
   n             record;
 
   uUserId       uuid;
-  vUserName     text;
 BEGIN
   SELECT userid INTO uUserId FROM db.session WHERE code = pSession;
 
@@ -714,7 +736,7 @@ BEGIN
     RETURN false;
   END IF;
 
-  SELECT filter, params INTO r FROM db.listener WHERE publisher = pPublisher AND session = pSession AND identity = pIdentity;
+  SELECT filter, params, renewed INTO r FROM db.listener WHERE publisher = pPublisher AND session = pSession AND identity = pIdentity;
 
   IF NOT FOUND THEN
     RETURN false;
@@ -773,12 +795,10 @@ BEGIN
 
   WHEN 'log' THEN
 
-    SELECT username INTO vUserName FROM db.user WHERE id = uUserId;
-
     SELECT * INTO f FROM jsonb_to_record(r.filter) AS x(types jsonb, codes jsonb, categories jsonb);
     SELECT * INTO d FROM jsonb_to_record(pData) AS x(type text, code integer, username text, category text);
 
-    RETURN vUserName           = d.username                                       AND
+    RETURN CanObserveLog(uUserId, d.username, r.renewed) AND
            coalesce(d.type     = ANY (JsonbToStrArray(f.types)),      true) AND
            coalesce(d.code     = ANY (JsonbToIntArray(f.codes)),      true) AND
            coalesce(d.category = ANY (JsonbToStrArray(f.categories)), true);

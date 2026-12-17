@@ -28,6 +28,7 @@ CREATE TABLE db.listener (
     identity    text NOT NULL,
     filter		jsonb NOT NULL,
     params		jsonb NOT NULL,
+    renewed     timestamptz,
     PRIMARY KEY (publisher, session, identity)
 );
 
@@ -38,3 +39,5 @@ COMMENT ON COLUMN db.listener.session IS 'Session code that owns this subscripti
 COMMENT ON COLUMN db.listener.identity IS 'Logical subscription name within the session (default: main).';
 COMMENT ON COLUMN db.listener.filter IS 'JSON criteria that incoming events must match (empty object = accept all).';
 COMMENT ON COLUMN db.listener.params IS 'Delivery parameters: type (notify/object/mixed/hook) and optional hook config.';
+
+COMMENT ON COLUMN db.listener.renewed IS 'Wall-clock time of the last subscription or renewal.';

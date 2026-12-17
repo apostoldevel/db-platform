@@ -24,14 +24,14 @@ Pub/Sub event system. Publishers emit events; listeners subscribe with filters a
 | Table | Description | Key Columns |
 |-------|-------------|-------------|
 | `db.publisher` | Publisher registry | `code text PK`, `name text`, `description text` |
-| `db.listener` | Listener subscriptions | `publisher text FK`, `session varchar FK`, `identity text`, `filter jsonb`, `params jsonb` |
+| `db.listener` | Listener subscriptions | `publisher text FK`, `session varchar FK`, `identity text`, `filter jsonb`, `params jsonb`, `renewed timestamptz` |
 
 ## Views — 2
 
 | View | Description |
 |------|-------------|
 | `Publisher` | Direct projection of `db.publisher` |
-| `Listener` | Direct projection of `db.listener` |
+| `Listener` | Projection of subscription fields |
 
 ## Functions (kernel schema) — ~14
 
@@ -50,6 +50,7 @@ Pub/Sub event system. Publishers emit events; listeners subscribe with filters a
 | `CreateListener(pPublisher, pSession, pIdentity, pFilter, pParams)` | `void` | Subscribe |
 | `EditListener(pPublisher, pSession, pIdentity, pFilter, pParams)` | `boolean` | Update subscription |
 | `DeleteListener(pPublisher, pSession, pIdentity)` | `boolean` | Unsubscribe |
+| `CanObserveLog(pUserId, pUsername, pRenewed)` | `boolean` | Own log rows or all rows for a recently renewed platform administrator |
 
 ### Validation
 

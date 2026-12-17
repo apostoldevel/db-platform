@@ -14,7 +14,7 @@ GRANT SELECT ON Publisher TO administrator;
 
 CREATE OR REPLACE VIEW Listener
 AS
-  SELECT * FROM db.listener;
+  SELECT publisher, session, identity, filter, params FROM db.listener;
 
 GRANT SELECT ON Listener TO administrator;
 
