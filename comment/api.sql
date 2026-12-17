@@ -6,6 +6,9 @@
 -- api.comment -----------------------------------------------------------------
 --------------------------------------------------------------------------------
 
+-- The contacts of an author (username, email, phone and their flags) are shown to
+-- an administrator and to the author himself, and are NULL to anyone else. They
+-- are hidden here, not in the answer: a search or a sort by them finds nothing.
 CREATE OR REPLACE VIEW api.comment
 AS
   WITH RECURSIVE tree AS (
@@ -13,7 +16,20 @@ AS
      UNION ALL
     SELECT c.*, array_append(t.sortlist, row_number() OVER (ORDER BY c.priority DESC))
       FROM Comment c INNER JOIN tree t ON c.parent = t.id
-  ) SELECT t.*, array_to_string(sortlist, '.', '0') AS Index FROM tree t;
+  ) SELECT t.id, t.parent, t.object,
+           t.entity, t.entitycode, t.entityname,
+           t.class, t.classcode, t.classlabel,
+           t.type, t.typecode, t.typename, t.typedescription, t.label,
+           t.owner,
+           CASE WHEN v.contacts THEN t.username END AS username,
+           t.name, t.given_name, t.family_name, t.patronymic_name,
+           CASE WHEN v.contacts THEN t.email END AS email,
+           CASE WHEN v.contacts THEN t.email_verified END AS email_verified,
+           CASE WHEN v.contacts THEN t.phone END AS phone,
+           CASE WHEN v.contacts THEN t.phone_verified END AS phone_verified,
+           t.priority, t.created, t.updated, t.text, t.data, t.picture,
+           t.sortlist, array_to_string(t.sortlist, '.', '0') AS Index
+      FROM tree t CROSS JOIN LATERAL (SELECT (SELECT IsAdmin()) OR t.owner = (SELECT current_userid()) AS contacts) v;
 
 GRANT SELECT ON api.comment TO administrator;
 
@@ -23,14 +39,15 @@ GRANT SELECT ON api.comment TO administrator;
 /**
  * @brief Retrieve all comments for a given object, sorted by priority and creation date.
  * @param {uuid} pObject - Target object identifier
- * @return {SETOF api.comment} - Threaded comment rows
+ * @return {SETOF api.comment} - Threaded comment rows; none when the caller may not read the object
+ * @see CheckCommentAccess
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.comment (
   pObject   uuid
 ) RETURNS   SETOF api.comment
 AS $$
-  SELECT * FROM api.comment WHERE object = pObject ORDER BY priority DESC, created DESC
+  SELECT * FROM api.comment WHERE object = pObject AND (SELECT CheckCommentAccess(pObject)) ORDER BY priority DESC, created DESC
 $$ LANGUAGE SQL
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;
@@ -39,14 +56,17 @@ $$ LANGUAGE SQL
 -- api.add_comment -------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
- * @brief Add a new comment as the current user.
- * @param {uuid} pParent - Parent comment identifier (NULL for top-level)
+ * @brief Add a new comment as the current user, to an object he may read.
+ * @param {uuid} pParent - Parent comment identifier, a comment of the same object (NULL for top-level)
  * @param {uuid} pObject - Target object identifier
  * @param {integer} pPriority - Sort priority (defaults to 0)
  * @param {text} pText - Comment body text
  * @param {jsonb} pData - Arbitrary JSON payload
  * @return {uuid} - New comment identifier
- * @see CreateComment
+ * @throws ReadOnlyError - When the session's account is read-only (CheckCommentReadOnly)
+ * @throws AccessDenied - When the object does not exist or the caller may not read it
+ * @throws NotFound - When pParent is not a comment of the object
+ * @see CreateComment, CheckCommentAccess
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.add_comment (
@@ -58,6 +78,16 @@ CREATE OR REPLACE FUNCTION api.add_comment (
 ) RETURNS       uuid
 AS $$
 BEGIN
+  PERFORM CheckCommentReadOnly();
+
+  IF NOT CheckCommentAccess(pObject) THEN
+    PERFORM AccessDenied();
+  END IF;
+
+  IF pParent IS NOT NULL AND NOT EXISTS (SELECT FROM db.comment WHERE id = pParent AND object = pObject) THEN
+    PERFORM NotFound();
+  END IF;
+
   RETURN CreateComment(pParent, pObject, current_userid(), coalesce(pPriority, 0), pText, pData);
 END;
 $$ LANGUAGE plpgsql
@@ -68,14 +98,15 @@ $$ LANGUAGE plpgsql
 -- api.update_comment ----------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
- * @brief Update a comment (owner or administrator only).
+ * @brief Update a comment: the owner while he may read the object, an administrator always.
  * @param {uuid} pId - Comment identifier
- * @param {integer} pPriority - Sort priority
- * @param {text} pText - Comment body text
- * @param {jsonb} pData - Arbitrary JSON payload
+ * @param {integer} pPriority - Sort priority (NULL keeps the current one)
+ * @param {text} pText - Comment body text (NULL keeps the current one)
+ * @param {jsonb} pData - Arbitrary JSON payload (NULL keeps the current one)
  * @return {void}
+ * @throws ReadOnlyError - When the session's account is read-only (CheckCommentReadOnly)
  * @throws NotFound - When the comment does not exist
- * @throws AccessDenied - When the caller is neither the owner nor an administrator
+ * @throws AccessDenied - When the caller is not an administrator and is not the owner, or may no longer read the object
  * @see EditComment
  * @since 1.0.0
  */
@@ -88,17 +119,18 @@ CREATE OR REPLACE FUNCTION api.update_comment (
 AS $$
 DECLARE
   uOwner        uuid;
+  uObject       uuid;
 BEGIN
-  SELECT owner INTO uOwner FROM db.comment WHERE id = pId;
+  PERFORM CheckCommentReadOnly();
+
+  SELECT owner, object INTO uOwner, uObject FROM db.comment WHERE id = pId;
 
   IF NOT FOUND THEN
     PERFORM NotFound();
   END IF;
 
-  IF uOwner <> current_userid() THEN
-    IF NOT IsUserRole(GetGroup('administrator')) THEN
-      PERFORM AccessDenied();
-    END IF;
+  IF NOT IsAdmin() AND (uOwner IS DISTINCT FROM current_userid() OR NOT CheckCommentAccess(uObject)) THEN
+    PERFORM AccessDenied();
   END IF;
 
   PERFORM EditComment(pId, pPriority, pText, pData);
@@ -113,9 +145,9 @@ $$ LANGUAGE plpgsql
 /**
  * @brief Upsert a comment and return the resulting row.
  * @param {uuid} pId - Comment identifier (NULL to create)
- * @param {uuid} pParent - Parent comment identifier
- * @param {uuid} pObject - Target object identifier
- * @param {integer} pPriority - Sort priority
+ * @param {uuid} pParent - Parent comment identifier (a new comment only)
+ * @param {uuid} pObject - Target object identifier (a new comment only)
+ * @param {integer} pPriority - Sort priority (NULL: 0 for a new comment, the current one for an existing)
  * @param {text} pText - Comment body text
  * @param {jsonb} pData - Arbitrary JSON payload
  * @return {SETOF api.comment} - The created or updated comment row
@@ -133,9 +165,9 @@ CREATE OR REPLACE FUNCTION api.set_comment (
 AS $$
 BEGIN
   IF pId IS NULL THEN
-    pId := api.add_comment(pParent, pObject, coalesce(pPriority, 0), pText, pData);
+    pId := api.add_comment(pParent, pObject, pPriority, pText, pData);
   ELSE
-    PERFORM api.update_comment(pId, coalesce(pPriority, 0), pText, pData);
+    PERFORM api.update_comment(pId, pPriority, pText, pData);
   END IF;
 
   RETURN QUERY SELECT * FROM api.comment WHERE id = pId;
@@ -148,16 +180,17 @@ $$ LANGUAGE plpgsql
 -- api.get_comment -------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
- * @brief Retrieve a single comment by identifier (with access check).
+ * @brief Retrieve a single comment by identifier.
  * @param {uuid} pId - Comment identifier
- * @return {SETOF api.comment} - Matching comment row
+ * @return {SETOF api.comment} - Matching comment row; none when the caller may not read its object
+ * @see CheckCommentAccess
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.get_comment (
   pId		uuid
 ) RETURNS	SETOF api.comment
 AS $$
-  SELECT * FROM api.comment WHERE id = pId AND CheckObjectAccess(id, B'100')
+  SELECT * FROM api.comment WHERE id = pId AND CheckCommentAccess(object)
 $$ LANGUAGE SQL
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;
@@ -166,11 +199,12 @@ $$ LANGUAGE SQL
 -- api.delete_comment ----------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
- * @brief Delete a comment (owner or administrator only).
+ * @brief Delete a comment: the owner while he may read the object, an administrator always.
  * @param {uuid} pId - Comment identifier
  * @return {boolean} - TRUE if deleted
+ * @throws ReadOnlyError - When the session's account is read-only (CheckCommentReadOnly)
  * @throws NotFound - When the comment does not exist
- * @throws AccessDenied - When the caller is neither the owner nor an administrator
+ * @throws AccessDenied - When the caller is not an administrator and is not the owner, or may no longer read the object
  * @see DeleteComment
  * @since 1.0.0
  */
@@ -180,17 +214,18 @@ CREATE OR REPLACE FUNCTION api.delete_comment (
 AS $$
 DECLARE
   uOwner        uuid;
+  uObject       uuid;
 BEGIN
-  SELECT owner INTO uOwner FROM db.comment WHERE id = pId;
+  PERFORM CheckCommentReadOnly();
+
+  SELECT owner, object INTO uOwner, uObject FROM db.comment WHERE id = pId;
 
   IF NOT FOUND THEN
-	PERFORM NotFound();
+    PERFORM NotFound();
   END IF;
 
-  IF uOwner <> current_userid() THEN
-    IF NOT IsUserRole(GetGroup('administrator')) THEN
-	  PERFORM AccessDenied();
-	END IF;
+  IF NOT IsAdmin() AND (uOwner IS DISTINCT FROM current_userid() OR NOT CheckCommentAccess(uObject)) THEN
+    PERFORM AccessDenied();
   END IF;
 
   RETURN DeleteComment(pId);
@@ -207,6 +242,8 @@ $$ LANGUAGE plpgsql
  * @param {jsonb} pSearch - Search conditions array
  * @param {jsonb} pFilter - Exact-match filter object
  * @return {SETOF bigint} - Record count
+ * @note An administrator reads every row; anyone else the rows of the objects
+ *       he names and may read (ObjectReadBound); none when he names none.
  * @since 1.2.1
  */
 CREATE OR REPLACE FUNCTION api.count_comment (
@@ -214,8 +251,18 @@ CREATE OR REPLACE FUNCTION api.count_comment (
   pFilter    jsonb default null
 ) RETURNS    SETOF bigint
 AS $$
+DECLARE
+  jFilter    jsonb := pFilter;
 BEGIN
-  RETURN QUERY EXECUTE api.sql('api', 'comment', pSearch, pFilter, 0, null, '{}'::jsonb, '["count(id)"]'::jsonb);
+  IF NOT IsAdmin() THEN
+    jFilter := ObjectReadBound(pSearch, pFilter);
+    IF jFilter IS NULL THEN
+      RETURN NEXT 0;
+      RETURN;
+    END IF;
+  END IF;
+
+  RETURN QUERY EXECUTE api.sql('api', 'comment', pSearch, jFilter, 0, null, '{}'::jsonb, '["count(id)"]'::jsonb);
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
@@ -232,6 +279,8 @@ $$ LANGUAGE plpgsql
  * @param {integer} pOffSet - Number of rows to skip
  * @param {jsonb} pOrderBy - Array of column names to sort by
  * @return {SETOF api.comment} - Matching comment rows
+ * @note An administrator reads every row; anyone else the rows of the objects
+ *       he names and may read (ObjectReadBound); none when he names none.
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.list_comment (
@@ -242,8 +291,17 @@ CREATE OR REPLACE FUNCTION api.list_comment (
   pOrderBy	jsonb default null
 ) RETURNS	SETOF api.comment
 AS $$
+DECLARE
+  jFilter    jsonb := pFilter;
 BEGIN
-  RETURN QUERY EXECUTE api.sql('api', 'comment', pSearch, pFilter, pLimit, pOffSet, pOrderBy);
+  IF NOT IsAdmin() THEN
+    jFilter := ObjectReadBound(pSearch, pFilter);
+    IF jFilter IS NULL THEN
+      RETURN;
+    END IF;
+  END IF;
+
+  RETURN QUERY EXECUTE api.sql('api', 'comment', pSearch, jFilter, pLimit, pOffSet, pOrderBy);
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
