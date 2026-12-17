@@ -63,8 +63,8 @@ GRANT SELECT ON api.file_data TO administrator;
  * @param {text} pFail - Failure callback function name
  * @return {SETOF api.file} - The created or updated file record
  * @throws ReadOnlyError - When the session's account is read-only and is not apibot (a read-only administrator is refused too, CanPassReadOnly)
- * @throws AccessDenied - When the file exists and the session holds no write bit on it (CheckFileAccess), when pOwner names a user other than the session's own (new file) or the current owner (existing file) and the session is not privileged, or the entry lands under /public and the session may not publish (CheckFilePublish)
- * @see SetFile, NewFilePath, CheckFileAccess
+ * @throws AccessDenied - When the file exists and the session holds no write bit on it (CheckFileAccess), when a new or moved file goes to a directory the session may not write (CheckFilePath), when pOwner names a user other than the session's own (new file) or the current owner (existing file) and the session is not privileged, or the entry lands under /public and the session may not publish (CheckFilePublish)
+ * @see SetFile, NewFilePath, CheckFileAccess, CheckFilePath
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.set_file (
@@ -88,7 +88,8 @@ CREATE OR REPLACE FUNCTION api.set_file (
 ) RETURNS   SETOF api.file
 AS $$
 DECLARE
-  vRoot     text;
+  vTarget   text;
+  vCurrent  text;
   uOwner    uuid;
 BEGIN
   -- A read-only account stores no file. The bot apibot (itself read-only) is
@@ -125,19 +126,29 @@ BEGIN
     END IF;
   END IF;
 
-  IF pPath IS NULL THEN
-    SELECT path INTO pPath FROM db.file WHERE id = pId;
-  END IF;
-
-  IF pPath IS NOT NULL THEN
-    vRoot := split_part(pPath, '/', 2);
-    IF vRoot IS NOT NULL THEN
-      pRoot := GetFile(null::uuid, vRoot);
-      IF pRoot IS NULL THEN
-        pRoot := NewFilePath(concat('/', vRoot));
-      END IF;
+  -- A new file, or one that changes its directory, is a write into the
+  -- directory it goes to. A file written where it lies asks nothing more, and
+  -- without a path it stays where its parent is, whatever path it was made with.
+  IF pId IS NOT NULL AND pPath IS NULL THEN
+    pRoot := null;
+    pParent := null;
+  ELSE
+    IF pPath IS NOT NULL THEN
+      vTarget := concat('/', array_to_string(path_to_array(pPath), '/'));
+    ELSE
+      vTarget := CollectFilePath(coalesce(pParent, pRoot));
     END IF;
 
+    SELECT CollectFilePath(parent) INTO vCurrent FROM db.file WHERE id = pId;
+
+    IF vTarget IS DISTINCT FROM vCurrent AND NOT CheckFilePath(vTarget) THEN
+      PERFORM AccessDenied();
+    END IF;
+  END IF;
+
+  -- The root follows from the parent (NewFile, EditFile).
+  IF pPath IS NOT NULL THEN
+    pRoot := null;
     pParent := NewFilePath(pPath);
   END IF;
 

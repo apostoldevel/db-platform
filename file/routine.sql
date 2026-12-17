@@ -152,7 +152,9 @@ $$ LANGUAGE plpgsql
  * that root passes: this is a gate on one name, the rest of the tree is
  * governed by the masks as before.
  *
- * @param {uuid} pRoot - Root of the entry being written (NULL when the entry is a root)
+ * The root is read from the parent: the one passed in may name another tree.
+ *
+ * @param {uuid} pRoot - Not used, the root comes from pParent
  * @param {uuid} pParent - Parent directory (NULL for a root)
  * @param {text} pName - Name of the entry
  * @return {boolean} - TRUE if the write is allowed
@@ -177,10 +179,7 @@ BEGIN
     RETURN session_user = 'kernel' OR IsAdminOrBot();
   END IF;
 
-  uRoot := pRoot;
-  IF uRoot IS NULL THEN
-    SELECT root INTO uRoot FROM db.file WHERE id = pParent;
-  END IF;
+  SELECT root INTO uRoot FROM db.file WHERE id = pParent;
 
   PERFORM FROM db.file WHERE id = uRoot AND parent IS NULL AND name = 'public';
   IF NOT FOUND THEN
@@ -200,7 +199,7 @@ $$ LANGUAGE plpgsql STABLE
 /**
  * @brief Insert a new file record into the virtual file system.
  * @param {uuid} pId - Explicit identifier (NULL to auto-generate)
- * @param {uuid} pRoot - Root node of the file tree
+ * @param {uuid} pRoot - Parent directory when pParent is NULL; the root stored is always that of the parent
  * @param {uuid} pParent - Parent directory identifier
  * @param {text} pName - File or directory name
  * @param {char} pType - Entry type: "-" file, "d" directory, "l" link, "s" storage
@@ -240,13 +239,15 @@ CREATE OR REPLACE FUNCTION NewFile (
 AS $$
 DECLARE
   uId       uuid;
+  uRoot     uuid;
   nLevel    integer;
 BEGIN
   nLevel := 0;
   pParent := coalesce(pParent, pRoot);
 
   IF pParent IS NOT NULL THEN
-    SELECT level + 1 INTO nLevel FROM db.file WHERE id = pParent;
+    SELECT level + 1, root INTO nLevel, uRoot FROM db.file WHERE id = pParent;
+    pRoot := coalesce(uRoot, pRoot);
   END IF;
 
   IF NOT CheckFilePublish(pRoot, pParent, pName) THEN
@@ -335,7 +336,7 @@ $$ LANGUAGE plpgsql
 /**
  * @brief Update an existing file record (NULL parameters keep current values).
  * @param {uuid} pId - File identifier to update
- * @param {uuid} pRoot - New root node
+ * @param {uuid} pRoot - When given (or pParent is), the root is set to that of the parent directory
  * @param {uuid} pParent - New parent directory
  * @param {text} pName - New file name
  * @param {uuid} pOwner - New owner
@@ -378,8 +379,12 @@ BEGIN
   -- name after it decide whether the content lands under /public — a move
   -- into the root as much as new bytes for a file already there.
   SELECT root, parent, name INTO r FROM db.file WHERE id = pId;
-  IF FOUND AND NOT CheckFilePublish(coalesce(pRoot, r.root), coalesce(pParent, r.parent), coalesce(pName, r.name)) THEN
+  IF FOUND AND NOT CheckFilePublish(r.root, coalesce(pParent, r.parent), coalesce(pName, r.name)) THEN
     PERFORM AccessDenied();
+  END IF;
+
+  IF coalesce(pRoot, pParent) IS NOT NULL THEN
+    pRoot := (SELECT root FROM db.file WHERE id = coalesce(pParent, r.parent));
   END IF;
 
   UPDATE db.file
@@ -811,6 +816,71 @@ BEGIN
   END IF;
 
   RETURN coalesce(bMask & pMask = pMask, false);
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- CheckFilePath ---------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Check whether the current session may place an entry in the directory pPath.
+ *
+ * The deepest directory of the path that exists decides. A top-level one is
+ * open to every session, for a file and for a new directory in it, and so is a
+ * tree that does not exist yet; any other must carry the write bit for the
+ * session (CheckFileAccess, its bypasses included).
+ *
+ * The folder of an object, /<class>/<object>/, with everything below it, is
+ * open to a session that may write the object; for anyone else the write bit
+ * is asked of the class directory too, while the folder does not exist. The "public" root is governed by
+ * CheckFilePublish on top of this.
+ *
+ * @param {text} pPath - Directory path; its missing segments would be created
+ * @param {uuid} pObject - Object the entry is being attached to: its folder is open, the caller has checked the object
+ * @return {boolean} - TRUE if the entry may be placed there
+ * @see CheckFileAccess, CheckFilePublish, NewFilePath
+ * @since 1.2.61
+ */
+CREATE OR REPLACE FUNCTION CheckFilePath (
+  pPath      text,
+  pObject    uuid DEFAULT null
+) RETURNS    boolean
+AS $$
+DECLARE
+  arPath     text[];
+  uId        uuid;
+  uNext      uuid;
+  uObject    uuid;
+  bForeign   boolean := false;
+  nDepth     integer := 0;
+BEGIN
+  arPath := path_to_array(pPath);
+
+  IF coalesce(array_length(arPath, 1), 0) < 2 THEN
+    RETURN true;
+  END IF;
+
+  IF arPath[2] ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN
+    uObject := arPath[2]::uuid;
+    IF arPath[1] = GetClassCode(GetObjectClass(uObject)) THEN
+      IF uObject = pObject OR (CheckObjectAccess(uObject, B'010') AND CheckObjectArea(uObject)) THEN
+        RETURN true;
+      END IF;
+      bForeign := true;
+    END IF;
+  END IF;
+
+  FOR i IN 1..array_length(arPath, 1)
+  LOOP
+    uNext := GetFile(uId, arPath[i]);
+    EXIT WHEN uNext IS NULL;
+    uId := uNext;
+    nDepth := i;
+  END LOOP;
+
+  RETURN nDepth = 0 OR (nDepth = 1 AND NOT bForeign) OR CheckFileAccess(uId, B'010');
 END;
 $$ LANGUAGE plpgsql STABLE
    SECURITY DEFINER

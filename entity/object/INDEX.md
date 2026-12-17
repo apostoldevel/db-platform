@@ -165,7 +165,7 @@ table.sql → security.sql → view.sql → routine.sql → api.sql → rest.sql
 
 ### File Operations
 
-`NewObjectFile` (attaching an existing file — given as `pFile` or found at the path — needs read access to it: `CheckFileAccess`, `AccessDenied` otherwise, since 1.2.24), `EditObjectFile`, `DeleteObjectFile`, `ClearObjectFiles`, `SetObjectFile`, `GetObjectFiles`, `GetObjectFilesJson`, `GetObjectFilesJsonb`.
+`NewObjectFile` (attaching an existing file — given as `pFile` or found at the path — needs read access to it: `CheckFileAccess`, `AccessDenied` otherwise, since 1.2.24; a new file goes to the object's folder or to a directory the session may write, `CheckFilePath`, since 1.2.61), `CheckObjectFileWrite(pObject, pFile)` (since 1.2.61: may a file be changed or deleted through the object — the `w` bit of the file, or the file is attached and is the object's own: same owner, or it lies in the object's folder), `EditObjectFile` (`AccessDenied` when that says no and the call would change the file), `DeleteObjectFile` (always detaches; the file itself is deleted only when no object refers to it and that says yes), `ClearObjectFiles`, `SetObjectFile`, `GetObjectFiles`, `GetObjectFilesJson`, `GetObjectFilesJsonb`.
 
 ### Arbitrary Data
 

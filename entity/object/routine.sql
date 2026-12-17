@@ -1676,6 +1676,66 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- CheckObjectFileWrite --------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Check whether the current session may change or delete a file through an object.
+ *
+ * Attaching a file to an object takes only the right to read it, so the right
+ * to write the object alone does not reach the file. It does when the file is
+ * attached to the object and is the object's own: it has the owner of the object (NewObjectFile creates it
+ * so), or it lies in the object's folder, /<class>/<object>/, whose files keep
+ * their owner when the object changes its own. Any other file takes the write
+ * bit of the file itself. The caller has checked the right to the object.
+ *
+ * @param {uuid} pObject - Object identifier
+ * @param {uuid} pFile - File identifier
+ * @return {boolean} - TRUE if the file may be changed or deleted
+ * @see CheckFileAccess, CheckFilePublish
+ * @since 1.2.61
+ */
+CREATE OR REPLACE FUNCTION CheckObjectFileWrite (
+  pObject   uuid,
+  pFile     uuid
+) RETURNS   boolean
+AS $$
+DECLARE
+  r         record;
+  uFolder   uuid;
+  bOwn      boolean;
+BEGIN
+  IF CheckFileAccess(pFile, B'010') THEN
+    RETURN true;
+  END IF;
+
+  SELECT f.root, f.parent, f.name, f.owner INTO r
+    FROM db.file f INNER JOIN db.object_file o ON o.file = f.id AND o.object = pObject
+   WHERE f.id = pFile;
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  bOwn := coalesce(r.owner = GetObjectOwner(pObject), false);
+
+  IF NOT bOwn THEN
+    uFolder := FindFile(concat('/', GetClassCode(GetObjectClass(pObject)), '/', pObject));
+
+    bOwn := uFolder IS NOT NULL AND EXISTS (
+      WITH RECURSIVE tree(id, parent) AS (
+        SELECT id, parent FROM db.file WHERE id = r.parent
+         UNION
+        SELECT f.id, f.parent FROM db.file f INNER JOIN tree t ON f.id = t.parent
+      )
+      SELECT FROM tree WHERE id = uFolder);
+  END IF;
+
+  RETURN bOwn AND CheckFilePublish(r.root, r.parent, r.name);
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- NewObjectFile ---------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
@@ -1693,7 +1753,7 @@ $$ LANGUAGE plpgsql
  * @param {text} pDone - Callback on success
  * @param {text} pFail - Callback on failure
  * @return {uuid} - File identifier
- * @throws AccessDenied - When an existing file (given as pFile, or found at pPath/pName) is attached and the session may not read it (CheckFileAccess — a pFile nothing carries refuses the same way, except for the bypasses, which still hit the foreign key)
+ * @throws AccessDenied - When an existing file (given as pFile, or found at pPath/pName) is attached and the session may not read it (CheckFileAccess — a pFile nothing carries refuses the same way, except for the bypasses, which still hit the foreign key); when a new file goes to a directory that is neither the object's folder nor writable (CheckFilePath)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION NewObjectFile (
@@ -1712,7 +1772,6 @@ CREATE OR REPLACE FUNCTION NewObjectFile (
 ) RETURNS   uuid
 AS $$
 DECLARE
-  uRoot     uuid;
   uParent   uuid;
   vType     char;
   vClass    text;
@@ -1729,18 +1788,15 @@ BEGIN
   IF pFile IS NULL THEN
     vClass := GetClassCode(GetObjectClass(pObject));
 
-    uRoot := GetFile(null::uuid, vClass);
-    IF uRoot IS NULL THEN
-      uRoot := NewFilePath(concat('/', vClass));
+    IF pPath = '~/' THEN
+      pPath := concat('/', vClass, '/', pObject, '/');
+    ELSIF path_to_array(pPath) IS NULL THEN
+      pPath := concat('/', vClass, '/');
     END IF;
 
-    IF NULLIF(pPath, '') IS NOT NULL THEN
-      IF pPath = '~/' THEN
-        pPath := concat('/', vClass, '/', pObject, '/');
-      END IF;
-      uParent := NewFilePath(pPath);
-    ELSE
-      uParent := uRoot;
+    uParent := FindFile(pPath);
+    IF uParent IS NOT NULL THEN
+      pFile := GetFile(uParent, pName);
     END IF;
 
     vType := '-';
@@ -1758,9 +1814,13 @@ BEGIN
       END IF;
     END IF;
 
-    pFile := GetFile(uParent, pName);
     IF pFile IS NULL THEN
-      pFile := NewFile(null, uRoot, uParent, pName, vType, GetObjectOwner(pObject), null, null, pSize, pDate, pData, pMime, pText, pHash, pDone, pFail);
+      IF NOT CheckFilePath(pPath, pObject) THEN
+        PERFORM AccessDenied();
+      END IF;
+
+      uParent := NewFilePath(pPath);
+      pFile := NewFile(null, null, uParent, pName, vType, GetObjectOwner(pObject), null, null, pSize, pDate, pData, pMime, pText, pHash, pDone, pFail);
     ELSE
       bExists := true;
     END IF;
@@ -1796,6 +1856,7 @@ $$ LANGUAGE plpgsql
  * @param {text} pMime - New MIME type
  * @return {void}
  * @throws NotFound - When file cannot be resolved
+ * @throws AccessDenied - When the call would change a file the session may not write through this object (CheckObjectFileWrite)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION EditObjectFile (
@@ -1825,7 +1886,20 @@ BEGIN
     END IF;
   END IF;
 
-  PERFORM EditFile(pFile, null, null, pName, null, null, null, pSize, pDate, pData, pMime, pText, pHash);
+  IF CheckObjectFileWrite(pObject, pFile) THEN
+    PERFORM EditFile(pFile, null, null, pName, null, null, null, pSize, pDate, pData, pMime, pText, pHash);
+  ELSE
+    -- Attaching again a file that is only readable is no write, as long as
+    -- what the call names is what the file already has.
+    PERFORM FROM db.file
+      WHERE id = pFile
+        AND (coalesce(pName, name), coalesce(pSize, size), coalesce(pDate, date), coalesce(pData, data),
+             coalesce(pMime, mime), coalesce(pText, text), coalesce(pHash, hash))
+            IS NOT DISTINCT FROM (name, size, date, data, mime, text, hash);
+    IF NOT FOUND THEN
+      PERFORM AccessDenied();
+    END IF;
+  END IF;
 
   UPDATE db.object_file
      SET updated = Now()
@@ -1841,6 +1915,11 @@ $$ LANGUAGE plpgsql
 --------------------------------------------------------------------------------
 /**
  * @brief Remove a file attachment from an object; delete the file if unreferenced.
+ *
+ * The attachment is always removed. The file goes with it only when no other
+ * object refers to it and the session may write it through this object
+ * (CheckObjectFileWrite); otherwise the file stays.
+ *
  * @param {uuid} pObject - Object identifier
  * @param {uuid} pFile - File identifier (NULL to resolve by path+name)
  * @param {text} pName - File name (used when pFile is NULL)
@@ -1858,6 +1937,7 @@ CREATE OR REPLACE FUNCTION DeleteObjectFile (
 AS $$
 DECLARE
   vClass    text;
+  bWrite    boolean;
 BEGIN
   IF pFile IS NULL THEN
     IF NULLIF(NULLIF(pPath, ''), '~/') IS NULL THEN
@@ -1870,12 +1950,15 @@ BEGIN
     END IF;
   END IF;
 
+  -- Asked while the file is still attached: the attachment is part of the mask.
+  bWrite := CheckObjectFileWrite(pObject, pFile);
+
   DELETE FROM db.object_file WHERE object = pObject AND file = pFile;
 
   IF FOUND THEN
     PERFORM FROM db.object_file WHERE file = pFile;
 
-    IF NOT FOUND THEN
+    IF NOT FOUND AND bWrite THEN
       PERFORM DeleteFile(pFile);
     END IF;
 
