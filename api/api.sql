@@ -584,6 +584,9 @@ WHEN others THEN
   PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
   PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
 
+  -- what SignIn recorded of a failed /sign/in was rolled back with the route: record it again
+  PERFORM SignInRouteFailed(pPath, pPayload, vErrorId, ErrorMessage);
+
   RETURN NEXT json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 
   nApiId := AddApiLog(pPath, pPayload);

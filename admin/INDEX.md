@@ -120,7 +120,7 @@ User management, authentication, authorization, sessions, and access control. Th
 
 ### Authentication & Login (~10)
 
-`Login`, `SignIn`, `Authenticate`, `Authorize`, `GetSession`, `CheckPassword` (2 overloads), `SetPassword`, `ChangePassword`, `CreateAuth`.
+`Login`, `SignIn`, `SignInFailed`, `SignInUnblock`, `SignInRouteFailed`, `SignInHost`, `SignInMinutes`, `ApiRoute`, `Authenticate`, `Authorize`, `GetSession`, `CheckPassword` (2 overloads), `SetPassword`, `ChangePassword`, `CreateAuth`.
 
 ### Session Management (~10)
 

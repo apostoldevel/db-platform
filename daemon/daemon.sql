@@ -2415,7 +2415,7 @@ BEGIN
   PERFORM SetOAuth2ClientId(null);
   PERFORM SetAccessMode(true);
 
-  IF pPath = '/sign/in' OR pPath = '/authenticate' THEN
+  IF ApiRoute(pPath) IN ('/sign/in', '/authenticate') THEN
     pPayload := pPayload - 'agent';
     pPayload := pPayload - 'host';
     pPayload := pPayload || jsonb_build_object('agent', pAgent, 'host', pHost);
@@ -2476,6 +2476,7 @@ DECLARE
   r             record;
 
   vSession      text;
+  vFailure      text;     -- why the credentials were refused, once they have been
 
   vMessage      text;
   vContext      text;
@@ -2491,7 +2492,7 @@ BEGIN
 
   pPath := lower(pPath);
 
-  IF pPath = '/sign/in' OR pPath = '/authenticate' THEN
+  IF ApiRoute(pPath) IN ('/sign/in', '/authenticate') THEN
     pPayload := pPayload - 'agent';
     pPayload := pPayload - 'host';
     pPayload := pPayload || jsonb_build_object('agent', pAgent, 'host', pHost);
@@ -2500,7 +2501,8 @@ BEGIN
   vSession := SignIn(CreateSystemOAuth2(), pUsername, pPassword, pAgent, pHost);
 
   IF vSession IS NULL THEN
-    PERFORM AuthenticateError(GetErrorMessage());
+    vFailure := GetErrorMessage();
+    PERFORM AuthenticateError(vFailure);
   END IF;
 
   FOR r IN SELECT * FROM api.run(pMethod, pPath, pPayload)
@@ -2520,6 +2522,11 @@ WHEN others THEN
   SELECT * INTO ErrorCode, ErrorMessage, vErrorId FROM ParseMessage(vMessage);
 
   PERFORM WriteRequestError(null, ErrorCode, ErrorMessage, vContext);
+
+  -- what SignIn recorded of a failure was rolled back with the request: record it again
+  IF vFailure IS NOT NULL THEN
+    PERFORM SignInFailed(pUsername, pHost, vFailure);
+  END IF;
 
   RETURN NEXT json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));
 
@@ -2581,7 +2588,7 @@ BEGIN
 
   pPath := lower(pPath);
 
-  IF pPath = '/sign/in' OR pPath = '/authenticate' THEN
+  IF ApiRoute(pPath) IN ('/sign/in', '/authenticate') THEN
     pPayload := pPayload - 'agent';
     pPayload := pPayload - 'host';
     pPayload := pPayload || jsonb_build_object('agent', pAgent, 'host', pHost);
@@ -2686,7 +2693,7 @@ BEGIN
     pTimeWindow := INTERVAL '1 min';
   END IF;
 
-  IF pPath = '/sign/in' OR pPath = '/authenticate' THEN
+  IF ApiRoute(pPath) IN ('/sign/in', '/authenticate') THEN
     Payload := Payload - 'agent';
     Payload := Payload - 'host';
     Payload := Payload || jsonb_build_object('agent', pAgent, 'host', pHost);
@@ -2790,7 +2797,7 @@ BEGIN
 
   pPath := lower(pPath);
 
-  IF pPath = '/sign/in' OR pPath = '/authenticate' THEN
+  IF ApiRoute(pPath) IN ('/sign/in', '/authenticate') THEN
     pPayload := pPayload - 'agent';
     pPayload := pPayload - 'host';
     pPayload := pPayload || jsonb_build_object('agent', pAgent, 'host', pHost);

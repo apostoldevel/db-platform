@@ -7260,12 +7260,15 @@ BEGIN
     IF NOT IsSystemContextLogin(up.username) THEN
       UPDATE db.user SET status = set_bit(set_bit(status, 3, 0), 2, 1), lock_date = null WHERE id = up.id;
 
+      -- The failure counter and its time go to zero in every profile: SignInFailed
+      -- counts in all of them and locks by the largest.
       UPDATE db.profile
          SET input_error = 0,
-             input_count = input_count + 1,
-             input_last = now(),
-             lc_ip = pHost
-       WHERE userid = up.id AND scope = uScope;
+             input_error_last = null,
+             input_count = input_count + CASE WHEN scope = uScope THEN 1 ELSE 0 END,
+             input_last = CASE WHEN scope = uScope THEN now() ELSE input_last END,
+             lc_ip = CASE WHEN scope = uScope THEN pHost ELSE lc_ip END
+       WHERE userid = up.id AND (scope = uScope OR input_error <> 0 OR input_error_last IS NOT NULL);
     END IF;
 
     PERFORM DoLogin(up.id);
@@ -7294,7 +7297,8 @@ $$ LANGUAGE plpgsql
 --------------------------------------------------------------------------------
 /**
  * @brief Safe login wrapper: calls Login and catches exceptions.
- *        On failure, increments error counters and temporarily locks after 5 failed attempts.
+ *        On failure, records it (SignInFailed): the account counter and lock,
+ *        and the block of the address.
  * @param {bigint} pOAuth2 - OAuth 2.0 session parameters identifier
  * @param {text} pRoleName - Username (login)
  * @param {text} pPassword - Password
@@ -7313,14 +7317,28 @@ CREATE OR REPLACE FUNCTION SignIn (
 ) RETURNS       text
 AS $$
 DECLARE
-  up            db.user%rowtype;
-
-  nInputError   integer;
-
+  vClient       text;
   vMessage      text;
   vContext      text;
 BEGIN
   PERFORM SetErrorMessage('Success.');
+
+  -- Inside a client request the address is the one the transport gave
+  -- (SetClientHost), not one the caller passed along: a sign-in nested in
+  -- another route must not choose the address it is checked and counted by.
+  vClient := NULLIF(current_setting('daemon.client_host', true), '');
+
+  IF vClient IS NOT NULL THEN
+    BEGIN
+      pHost := vClient::inet;
+    EXCEPTION
+    WHEN others THEN
+      pHost := null;  -- CheckIPTable reads the setting itself and refuses
+    END;
+  END IF;
+
+  -- expired automatic address blocks go before Login checks the deny list
+  PERFORM SignInUnblock(pRoleName);
 
   BEGIN
     RETURN Login(pOAuth2, pRoleName, pPassword, pAgent, pHost);
@@ -7334,33 +7352,354 @@ BEGIN
     PERFORM SetCurrentUserId(null);
     PERFORM SetOAuth2ClientId(null);
 
-    SELECT * INTO up FROM db.user WHERE type = 'U' AND lower(username) = lower(pRoleName);
-
-    IF FOUND AND NOT up.readonly AND NOT IsSystemContextLogin(up.username) THEN
-      UPDATE db.profile
-         SET input_error = input_error + 1,
-             input_error_last = now(),
-             input_error_all = input_error_all + 1
-       WHERE userid = up.id;
-
-      SELECT max(input_error) INTO nInputError FROM db.profile WHERE userid = up.id GROUP BY userid;
-
-      IF FOUND THEN
-        IF nInputError >= 5 AND pRoleName != 'demo' THEN
-          -- Exponential backoff: 1m, 5m, 25m, 2h, 10h (capped)
-          UPDATE db.user SET lock_date = Now() + least(INTERVAL '1 min' * power(5, (nInputError / 5) - 1), INTERVAL '10 hour') WHERE id = up.id;
-        END IF;
-      END IF;
-    END IF;
-
-    INSERT INTO db.log (type, code, scope, username, event, text)
-    VALUES ('E', 9001, 'auth', coalesce(pRoleName, session_user), 'error', vMessage);
+    PERFORM SignInFailed(pRoleName, pHost, vMessage);
 
     INSERT INTO db.log (type, code, scope, username, event, text)
     VALUES ('D', 9001, 'auth', coalesce(pRoleName, session_user), 'context', vContext);
 
     RETURN null;
   END;
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- SignInHost ------------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief The client address a sign-in attempt is counted and blocked by.
+ *        Inside a client request — the client host of the request
+ *        (SetClientHost), whatever the caller passed; outside one — the given
+ *        host. NULL when it is not known, and for the unspecified address that
+ *        stands in for a missing one: such an attempt is not counted by
+ *        address, and no deny entry is written for it.
+ * @param {inet} pHost - Client IP address, as the caller of SignIn passed it
+ * @return {inet} - Single-host address, or NULL
+ * @see SignInFailed, SetClientHost, UnspecifiedHost
+ * @since 1.2.63
+ */
+CREATE OR REPLACE FUNCTION SignInHost (
+  pHost         inet
+) RETURNS       inet
+AS $$
+DECLARE
+  vClient       text;
+  vHost         inet;
+BEGIN
+  vClient := NULLIF(current_setting('daemon.client_host', true), '');
+
+  IF vClient IS NOT NULL THEN
+    vHost := vClient::inet;
+  ELSE
+    vHost := pHost;
+  END IF;
+
+  IF vHost IS NULL OR host(vHost)::inet = UnspecifiedHost() THEN
+    RETURN null;
+  END IF;
+
+  RETURN host(vHost)::inet;
+EXCEPTION
+WHEN invalid_text_representation THEN
+  RETURN null;
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- SignInMinutes ---------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief A period of the sign-in address block from the registry
+ *        (CONFIG\Security\SignIn), in minutes, held between 1 minute and
+ *        one year.
+ * @param {text} pName - Value name: WindowMinutes or BlockMinutes
+ * @param {integer} pDefault - Value when the registry has none
+ * @return {interval}
+ * @see SignInFailed, SignInUnblock
+ * @since 1.2.63
+ */
+CREATE OR REPLACE FUNCTION SignInMinutes (
+  pName         text,
+  pDefault      integer
+) RETURNS       interval
+AS $$
+BEGIN
+  RETURN make_interval(mins => least(greatest(coalesce(RegGetValueInteger('CURRENT_CONFIG', 'CONFIG\Security\SignIn', pName, null), pDefault), 1), 525600));
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- SignInUnblock ---------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Removes the expired automatic deny entries of a user.
+ *
+ *        SignInFailed denies an address to a user by a one-address entry in
+ *        db.iptable (type 'D', range = 1) and logs it (scope 'auth', event
+ *        'block', text '<address> #<entry id>'). An entry is removed once that
+ *        log record is older than the block period (BlockMinutes). An entry
+ *        without such a record — entered by hand — is never removed here.
+ *
+ *        Never raises: a failure is reported as a warning and the sign-in
+ *        goes on.
+ *
+ * @param {text} pRoleName - Username (login)
+ * @return {void}
+ * @see SignInFailed
+ * @since 1.2.63
+ */
+CREATE OR REPLACE FUNCTION SignInUnblock (
+  pRoleName     text
+) RETURNS       void
+AS $$
+DECLARE
+  uUserId       uuid;
+  vUserName     text;
+BEGIN
+  IF NULLIF(pRoleName, '') IS NULL THEN
+    RETURN;
+  END IF;
+
+  SELECT id, username INTO uUserId, vUserName FROM db.user WHERE type = 'U' AND lower(username) = lower(pRoleName);
+
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+
+  PERFORM FROM db.iptable WHERE userid = uUserId AND type = 'D' AND range = 1;
+
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+
+  DELETE FROM db.iptable t
+   WHERE t.userid = uUserId AND t.type = 'D' AND t.range = 1
+     AND EXISTS (
+           SELECT FROM db.log l
+            WHERE l.username = vUserName AND l.scope = 'auth' AND l.event = 'block'
+              AND l.text = host(t.addr) || ' #' || t.id
+              AND l.datetime <= now() - SignInMinutes('BlockMinutes', 15)
+         );
+EXCEPTION
+WHEN others THEN
+  RAISE WARNING 'SignInUnblock: %', SQLERRM;
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- SignInFailed ----------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Records a failed sign-in: the account counter and lock, the event log
+ *        and the address block.
+ *
+ *        Account: input_error of the profile grows; from 5 failures the account
+ *        is locked for 1 min, then 5, 25 min, 2 h, 10 h (capped). Read-only
+ *        accounts and 'demo' are not locked: a public password must not let
+ *        anyone lock it.
+ *
+ *        Address: every failure from an address is logged (scope 'auth', event
+ *        'failure', the address in text), the unknown login included. When the
+ *        failures from that address within the window reach the threshold, the
+ *        address is denied to the user being tried: a one-address entry in the
+ *        user's deny list (db.iptable, type 'D', range = 1), which Login checks
+ *        before the password, logged with event 'block' and text
+ *        '<address> #<entry id>'. The entry is removed by SignInUnblock after
+ *        the block period. Other users, and this user from another address,
+ *        are not affected.
+ *
+ *        Settings, registry CONFIG\Security\SignIn (integer values):
+ *          Failures      - threshold, failures from one address (default 20; 0 = off);
+ *                          kept well above the account lock (5), so that a user
+ *                          who mistypes the own password is locked as an account
+ *                          and not as an address
+ *          WindowMinutes - window the failures are counted in (default 10)
+ *          BlockMinutes  - how long the address stays denied (default 15)
+ *        and the string value Whitelist: comma-separated addresses or networks
+ *        in CIDR notation that are never blocked by address (a malformed entry
+ *        is skipped, the others apply).
+ *
+ *        The failure of the system client of a system context is only logged.
+ *
+ *        Called by SignIn, and again by the daemon entries whose transaction
+ *        part is rolled back by the error that ends a failed sign-in — what
+ *        SignIn recorded is lost with it, and is written here once more.
+ *
+ *        Never raises: a failure is reported as a warning, and the refusal of
+ *        the sign-in stays what it was.
+ *
+ * @param {text} pRoleName - Username (login), as given; may be unknown or NULL
+ * @param {inet} pHost - Client IP address
+ * @param {text} pMessage - The error message of the failure
+ * @return {void}
+ * @see SignIn, SignInUnblock, SignInHost
+ * @since 1.2.63
+ */
+CREATE OR REPLACE FUNCTION SignInFailed (
+  pRoleName     text,
+  pHost         inet,
+  pMessage      text
+) RETURNS       void
+AS $$
+DECLARE
+  up            db.user%rowtype;
+
+  vHost         inet;
+  vNet          text;
+
+  nInputError   integer;
+  nFailures     integer;
+  nThreshold    integer;
+  nEntry        integer;
+BEGIN
+  INSERT INTO db.log (type, code, scope, username, event, text)
+  VALUES ('E', 9001, 'auth', coalesce(pRoleName, session_user), 'error', coalesce(pMessage, 'Login failed.'));
+
+  IF IsSystemContextLogin(pRoleName) THEN
+    RETURN;
+  END IF;
+
+  -- The user row first, as Login takes it: a failure and a success of one
+  -- account, and two failures at the threshold, queue up on it.
+  SELECT * INTO up FROM db.user WHERE type = 'U' AND lower(username) = lower(pRoleName) FOR NO KEY UPDATE;
+
+  IF FOUND AND NOT up.readonly AND pRoleName != 'demo' THEN
+    UPDATE db.profile
+       SET input_error = input_error + 1,
+           input_error_last = now(),
+           input_error_all = input_error_all + 1
+     WHERE userid = up.id;
+
+    SELECT max(input_error) INTO nInputError FROM db.profile WHERE userid = up.id GROUP BY userid;
+
+    IF FOUND AND nInputError >= 5 THEN
+      -- Exponential backoff: 1m, 5m, 25m, 2h, 10h (capped)
+      UPDATE db.user SET lock_date = Now() + least(INTERVAL '1 min' * power(5, (nInputError / 5) - 1), INTERVAL '10 hour') WHERE id = up.id;
+    END IF;
+  END IF;
+
+  vHost := SignInHost(pHost);
+
+  IF vHost IS NULL THEN
+    RETURN;
+  END IF;
+
+  INSERT INTO db.log (type, code, scope, username, event, text)
+  VALUES ('W', 9002, 'auth', coalesce(pRoleName, session_user), 'failure', host(vHost));
+
+  nThreshold := coalesce(RegGetValueInteger('CURRENT_CONFIG', 'CONFIG\Security\SignIn', 'Failures', null), 20);
+
+  IF nThreshold <= 0 OR up.id IS NULL THEN
+    RETURN;
+  END IF;
+
+  FOREACH vNet IN ARRAY coalesce(string_to_array_trim(RegGetValueString('CURRENT_CONFIG', 'CONFIG\Security\SignIn', 'Whitelist', null), ','), '{}'::text[])
+  LOOP
+    CONTINUE WHEN NULLIF(vNet, '') IS NULL;
+
+    BEGIN
+      IF vHost <<= vNet::inet THEN
+        RETURN;
+      END IF;
+    EXCEPTION
+    WHEN invalid_text_representation THEN
+      NULL;  -- a malformed entry is skipped; the others still apply
+    END;
+  END LOOP;
+
+  SELECT count(*) INTO nFailures
+    FROM db.log
+   WHERE type = 'W' AND scope = 'auth' AND datetime > now() - SignInMinutes('WindowMinutes', 10)
+     AND event = 'failure' AND text = host(vHost);
+
+  IF nFailures < nThreshold THEN
+    RETURN;
+  END IF;
+
+  -- an expired entry of this address goes first: the block is set again,
+  -- also when SignIn's removal of it was rolled back with the failure
+  PERFORM SignInUnblock(up.username);
+
+  IF NOT coalesce(CheckIPTable(up.id, 'D', vHost), false) THEN
+    INSERT INTO db.iptable (type, userid, addr, range)
+    VALUES ('D', up.id, vHost, 1)
+    RETURNING id INTO nEntry;
+
+    INSERT INTO db.log (type, code, scope, username, event, text)
+    VALUES ('W', 9003, 'auth', up.username, 'block', host(vHost) || ' #' || nEntry);
+  END IF;
+EXCEPTION
+WHEN others THEN
+  RAISE WARNING 'SignInFailed: %', SQLERRM;
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- ApiRoute --------------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief The route of a request path as api.run dispatches it: the /api/v1
+ *        prefix dropped, empty segments and a trailing '/' ignored
+ *        ('/api/v1//sign/in/' -> '/sign/in'). The transport passes the whole
+ *        path; a check of the route compares this, never the raw path.
+ * @param {text} pPath - Request path
+ * @return {text} - Route, beginning with '/'
+ * @since 1.2.63
+ */
+CREATE OR REPLACE FUNCTION ApiRoute (
+  pPath         text
+) RETURNS       text
+AS $$
+DECLARE
+  arPath        text[];
+BEGIN
+  arPath := path_to_array(lower(pPath));
+
+  IF arPath[1] = 'api' AND arPath[2] = 'v1' THEN
+    arPath := arPath[3:];
+  END IF;
+
+  RETURN '/' || coalesce(array_to_string(arPath, '/'), '');
+END;
+$$ LANGUAGE plpgsql STABLE
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- SignInRouteFailed -----------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Records a failed sign-in by the route /sign/in. The route raises its
+ *        failure (ERR-401-002), the handler of api.run rolls back what SignIn
+ *        recorded, and calls this to record it again. The address is the
+ *        client host of the request (SetClientHost), never one of the payload.
+ * @param {text} pPath - The path of the request
+ * @param {jsonb} pPayload - The request payload (username)
+ * @param {text} pErrorId - Error identifier of the failure (ParseMessage)
+ * @param {text} pMessage - Error message
+ * @return {void}
+ * @see SignInFailed, ApiRoute
+ * @since 1.2.63
+ */
+CREATE OR REPLACE FUNCTION SignInRouteFailed (
+  pPath         text,
+  pPayload      jsonb,
+  pErrorId      text,
+  pMessage      text
+) RETURNS       void
+AS $$
+BEGIN
+  IF ApiRoute(pPath) = '/sign/in' AND pErrorId = 'ERR-401-002' AND jsonb_typeof(pPayload) = 'object' THEN
+    PERFORM SignInFailed(NULLIF(pPayload->>'username', ''), null, pMessage);
+  END IF;
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER
