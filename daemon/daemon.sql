@@ -1258,6 +1258,12 @@ $$ LANGUAGE sql STABLE
  * The registration phone is encrypted with the auth_session until consumed.
  * Only hashes of the auth_session and the one-time code are stored.
  *
+ * An optional configuration hook kernel.ChallengeFixedCode(pPhone text, pUserId uuid) RETURNS text
+ * may fix the code of an existing user's number: a non-empty answer is that code and no SMS
+ * is sent; NULL, an empty string, a wrong-length answer, an error or no hook leaves the random code.
+ * Limits and attempts are unchanged. The fixed code is the same in every session, so wrong guesses add up
+ * across sessions: use it only for a number that holds no real account.
+ *
  * @param {text} pClientId - OAuth 2.0 client identifier (oauth2.audience.code)
  * @param {jsonb} pPayload - Request body
  * @param {text} pAgent - HTTP User-Agent string
@@ -1771,7 +1777,27 @@ BEGIN
   vAuthSession := url_encode(gen_random_bytes(32));
   vSessionHash := encode(digest(vAuthSession, 'sha256'), 'hex');
 
-  IF uUserId IS NOT NULL OR uScope IS NOT NULL THEN
+  -- A configuration may fix the code of an existing user's number: the hook
+  -- kernel.ChallengeFixedCode(phone, userid) returns it, or NULL (or is absent)
+  -- for the usual random code sent by SMS. Never for a registration.
+  IF uUserId IS NOT NULL AND to_regprocedure('kernel.ChallengeFixedCode(text,uuid)') IS NOT NULL THEN
+    BEGIN
+      EXECUTE 'SELECT kernel.ChallengeFixedCode($1, $2)::text' INTO vOtp USING vPhone, uUserId;
+      vOtp := NULLIF(vOtp, '');
+      IF vOtp IS NOT NULL AND vOtp !~ ('^[0-9]{' || nLength || '}$') THEN
+        PERFORM WriteToEventLog('W', 5000, 'kernel.ChallengeFixedCode: the answer is not a code of the configured length, ignored');
+        vOtp := NULL;
+      END IF;
+    EXCEPTION WHEN others THEN
+      PERFORM WriteToEventLog('W', 5000, 'kernel.ChallengeFixedCode failed, the random code is used: ' || SQLSTATE);
+      vOtp := NULL;
+    END;
+  END IF;
+
+  IF vOtp IS NOT NULL THEN
+    -- The fixed code: nothing is sent; it is checked, limited and spent as any other.
+    vCodeHash := encode(hmac(vOtp || ':' || vSessionHash, GetSecretKey(), 'sha256'), 'hex');
+  ELSIF uUserId IS NOT NULL OR uScope IS NOT NULL THEN
     -- 56 random bits: the bias of the modulo stays below 10^-7 for 9 digits.
     vOtp := lpad(((('x' || encode(gen_random_bytes(7), 'hex'))::bit(56)::bigint) % (10::bigint ^ nLength)::bigint)::text, nLength, '0');
 
