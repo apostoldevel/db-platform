@@ -926,6 +926,10 @@ $$ LANGUAGE plpgsql
  *        rest of this section is done. A channel nobody listens on is looked over by
  *        a job (api.sweep_notify_channel), or its rows would wait for ever and a
  *        row that carries a hold or a command would never be closed.
+ *        Waiting rows of a channel 'any': the oldest pLimit. Of an ordered channel (key, route):
+ *        the first waiting row of every key, less those that need nothing now (seen, the right
+ *        addressee, inside the grace or woken less than 3/4 sweep_every ago), the oldest pLimit;
+ *        the first look, the expired and (route) the unrouted over every waiting row, apart.
  *        Waiting rows: mark as seen, readdress where the addressee is gone, offer a row
  *        whose addressee stayed silent past the grace to the next live subscriber in the ring
  *        (one wake-up per row per 3/4 sweep_every, whoever sweeps: notify.queue.woken), close
@@ -951,6 +955,9 @@ DECLARE
   nTarget       integer;
   nCount        integer := 0;
   nRows         integer;
+  aHeads        bigint[];
+  aKeys         text[];
+  aHolders      integer[];
 BEGIN
   SELECT * INTO c FROM notify.channel WHERE code = pChannel;
 
@@ -958,10 +965,102 @@ BEGIN
     RETURN 0;
   END IF;
 
-  -- waiting rows
+  IF c.affinity <> 'any' THEN
+    -- An ordered channel (key, route): a row waits behind an earlier unfinished row of its key
+    -- (notify.take), and only the first one can be taken. The look-over below goes to the first
+    -- waiting row of every key, so that rows standing behind their own key do not fill the
+    -- limit and keep the first rows of later keys out of reach. What does not depend on the
+    -- order is done here, over every waiting row: the first look, the expired, the unrouted.
+
+    -- the first look: grace and expire count from here
+    UPDATE notify.queue SET seen = dNow
+     WHERE id IN (
+       SELECT id FROM notify.queue
+        WHERE channel = c.code AND state = 0 AND seen IS NULL
+        ORDER BY id
+        LIMIT pLimit
+          FOR UPDATE SKIP LOCKED
+     );
+
+    -- expired, wherever they stand in their key
+    FOR q IN
+      SELECT * FROM notify.queue
+       WHERE channel = c.code AND state = 0
+         AND seen + coalesce(expire, c.expire) < dNow
+       ORDER BY id
+       LIMIT pLimit
+         FOR UPDATE SKIP LOCKED
+    LOOP
+      IF notify.never_sent(q) THEN
+        PERFORM notify.close(q.id, 'unsent: expired', false);
+      ELSE
+        PERFORM notify.close(q.id, 'orphaned: expired before a repeat, outcome unknown', true);
+      END IF;
+
+      nCount := nCount + 1;
+    END LOOP;
+
+    -- route: the live holder of every key that has a waiting row, asked once per key per call
+    -- (the look-over of the first rows below reads it from here too). The cost of a call grows
+    -- with the number of keys that wait, not with pLimit: that is the price of reaching every key.
+    -- An expired row is left to the pass above, so that it is closed as expired, not unrouted.
+    IF c.affinity = 'route' THEN
+      SELECT array_agg(d.key), array_agg(notify.route_target(c.target_fn, d.key, c.alive))
+        INTO aKeys, aHolders
+        FROM (SELECT DISTINCT key FROM notify.queue
+               WHERE channel = c.code AND state = 0 AND key IS NOT NULL) d;
+
+      -- rows past the grace whose key has no live holder, also behind a taken row
+      FOR q IN
+        SELECT * FROM notify.queue
+         WHERE channel = c.code AND state = 0 AND seen + c.grace < dNow
+           AND NOT coalesce(seen + coalesce(expire, c.expire) < dNow, false)
+           AND key = ANY (ARRAY(SELECT u.k FROM unnest(aKeys, aHolders) AS u(k, h) WHERE u.h IS NULL))
+         ORDER BY id
+         LIMIT pLimit
+           FOR UPDATE SKIP LOCKED
+      LOOP
+        IF notify.never_sent(q) THEN
+          PERFORM notify.close(q.id, 'unrouted: no holder', false);
+        ELSE
+          PERFORM notify.close(q.id, 'orphaned: no holder after a delivery, outcome unknown', true);
+        END IF;
+
+        nCount := nCount + 1;
+      END LOOP;
+    END IF;
+
+    -- the first waiting row of every key (a row without a key stands alone), less those that need
+    -- nothing now: seen, addressed to the right subscriber, and inside the grace or woken less than
+    -- 3/4 sweep_every ago. Oldest first, up to the limit.
+    SELECT array_agg(h.id ORDER BY h.id) INTO aHeads
+      FROM (
+        SELECT f.id
+          FROM (
+            SELECT DISTINCT ON (key, CASE WHEN key IS NULL THEN id END) id, state, key, target, seen, woken
+              FROM notify.queue
+             WHERE channel = c.code AND state < 2
+             ORDER BY key, CASE WHEN key IS NULL THEN id END, id
+          ) f
+          LEFT JOIN unnest(aKeys, aHolders) AS u(k, h) ON u.k = f.key
+         WHERE f.state = 0
+           AND NOT (f.seen IS NOT NULL AND f.target IS NOT NULL
+                    AND (f.seen + c.grace >= dNow OR coalesce(f.woken + c.sweep_every * 3 / 4 > dNow, false))
+                    AND f.target IS NOT DISTINCT FROM
+                        CASE WHEN c.affinity = 'route' AND f.key IS NOT NULL THEN u.h
+                             WHEN c.affinity = 'route' THEN notify.route_target(c.target_fn, f.key, c.alive)
+                             WHEN notify.is_alive(f.target, c.alive) THEN f.target
+                        END)
+         ORDER BY f.id
+         LIMIT pLimit
+      ) h;
+  END IF;
+
+  -- waiting rows: the oldest of the channel ('any'), the first rows of the keys chosen above (key, route)
   FOR q IN
     SELECT * FROM notify.queue
      WHERE channel = c.code AND state = 0
+       AND (c.affinity = 'any' OR id = ANY (aHeads))
      ORDER BY id
      LIMIT pLimit
        FOR UPDATE SKIP LOCKED
