@@ -1357,6 +1357,38 @@ $$ LANGUAGE plpgsql;
 
 --------------------------------------------------------------------------------
 /**
+ * @brief Raise an error when the provider requires a confirmed phone number and its token carries none.
+ * @return {void}
+ * @since 1.2.64
+ * @see AccountConflict
+ */
+CREATE OR REPLACE FUNCTION PhoneNotConfirmed()
+RETURNS void
+AS $$
+BEGIN
+  RAISE EXCEPTION '%', GetExceptionStr(400, 75);
+END;
+$$ LANGUAGE plpgsql;
+
+--------------------------------------------------------------------------------
+/**
+ * @brief Raise an error when an external identity cannot be linked to a local account without merging accounts.
+ * @param {text} pReason - Why the identity cannot be linked
+ * @return {void}
+ * @since 1.2.64
+ * @see PhoneNotConfirmed
+ */
+CREATE OR REPLACE FUNCTION AccountConflict (
+  pReason   text
+) RETURNS   void
+AS $$
+BEGIN
+  RAISE EXCEPTION '%', format(GetExceptionStr(400, 76), pReason);
+END;
+$$ LANGUAGE plpgsql;
+
+--------------------------------------------------------------------------------
+/**
  * @brief Raise an error when operations on documents in the guest area are attempted.
  * @return {void}
  * @since 1.0.0

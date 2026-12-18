@@ -159,6 +159,8 @@ SELECT RegisterError('ERR-400-200', 400, 'E', 'validation', 'ru', 'Моя оши
 |------|----------|---------|----------|
 | ERR-400-070 | IssuerNotFound | OAuth 2.0: Issuer not FOUND: %s | auth |
 | ERR-400-071 | AudienceNotFound | OAuth 2.0: Client not FOUND | auth |
+| ERR-400-075 | PhoneNotConfirmed | OAuth 2.0: The provider did not confirm a phone number | auth |
+| ERR-400-076 | AccountConflict | OAuth 2.0: The account cannot be linked: %s | auth |
 
 ### Registry
 

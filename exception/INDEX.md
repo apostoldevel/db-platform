@@ -87,9 +87,9 @@ None.
 
 `JsonIsEmpty`, `JsonKeyNotFound`, `SomethingWentWrong`, `OperationNotPossible`, `EndPointNotSet`.
 
-### OAuth2 (3)
+### OAuth2 (5)
 
-`AudienceNotFound`, `IssuerNotFound`, `InvalidVerificationCodeType`.
+`AudienceNotFound`, `IssuerNotFound`, `PhoneNotConfirmed`, `AccountConflict`, `InvalidVerificationCodeType`.
 
 ### Forbidden, group 403 (6, since 1.2.31)
 

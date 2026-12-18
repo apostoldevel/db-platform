@@ -345,6 +345,19 @@ $$ LANGUAGE plpgsql
  * oauth2.provider_claim.email_trusted for a provider that sends none. Where the
  * address is taken but unconfirmed, the account is created without it.
  *
+ * The phone number is read the same way: claim phone_number, confirmed by
+ * phone_number_verified, or by the key phone_trusted of the provider's claim
+ * mapping for a provider that sends none. A confirmed number that belongs to an
+ * account whose own number is confirmed in this scope reaches that account.
+ * A number that is unconfirmed, or taken by another account, is not stored.
+ * The key phone_required refuses a login whose token carries no confirmed
+ * number (PhoneNotConfirmed), whether or not the identity is linked already.
+ * The number is read only for a provider whose mapping has one of these keys.
+ * An account found by a confirmed address is linked as before; otherwise, where
+ * the account the number leads to already holds another identity of the same
+ * provider, or a different address, the login is refused (AccountConflict)
+ * rather than merging anything.
+ *
  * @param {text} pToken - External JWT access token
  * @param {text} pAgent - HTTP User-Agent string
  * @param {inet} pHost - Client IP address
@@ -382,7 +395,19 @@ DECLARE
   jClaims       jsonb;
 
   bEmailTrusted boolean;
+  bPhoneTrusted boolean;
+  bPhoneRequired boolean;
+  bPhoneConfirmed boolean;
 
+  jPhoneClaim   jsonb;
+
+  uPhoneUserId  uuid;
+  vPhoneUserType char;
+  vPhoneUserEmail text;
+  bPhoneUserVerified boolean;
+
+  vPhone        text;
+  vPhoneVerified text;
   vEmailVerified text;
   vLocale       text;
 
@@ -485,6 +510,63 @@ BEGIN
         profile.email_verified := vEmailVerified IN ('true', 't', '1', 'yes', 'on');
       END IF;
 
+      -- Phone number. The mapping entry is either a claim name or, for a
+      -- provider that nests the number (Yandex: default_phone.number), a JSON
+      -- array that is the path to it. A dotted string is not taken as a path:
+      -- claim names may legitimately contain dots.
+      --
+      -- Read only for a provider whose rule names the phone at all (any of the
+      -- keys phone, phone_trusted, phone_required): linking by number is an
+      -- administrator's decision per provider, never a default that an update
+      -- of the platform switches on for providers configured before it.
+      IF jClaims ?| ARRAY['phone', 'phone_trusted', 'phone_required'] THEN
+        jPhoneClaim := coalesce(jClaims->'phone', '"phone_number"'::jsonb);
+      END IF;
+
+      IF jsonb_typeof(jPhoneClaim) = 'array' AND jsonb_array_length(jPhoneClaim) > 0
+         AND NOT EXISTS (SELECT FROM jsonb_array_elements(jPhoneClaim) e WHERE jsonb_typeof(e) <> 'string') THEN
+        vPhone := jPayload #>> ARRAY(SELECT e FROM jsonb_array_elements_text(jPhoneClaim) WITH ORDINALITY AS x(e, n) ORDER BY n);
+      ELSIF jsonb_typeof(jPhoneClaim) = 'string' THEN
+        vPhone := jPayload->>(jPhoneClaim #>> '{}');
+      END IF;
+
+      -- The form db.user keeps (TrimPhone: digits only, 10 to 12 of them). A
+      -- number that TrimPhone would refuse is treated as no number rather than
+      -- raised: the login itself is not at fault.
+      vPhone := nullif(regexp_replace(coalesce(vPhone, ''), '[^0-9]', '', 'g'), '');
+
+      IF length(vPhone) BETWEEN 10 AND 12 THEN
+        vPhone := TrimPhone(vPhone);
+      ELSE
+        vPhone := null;
+      END IF;
+
+      -- Confirmation follows the address rules exactly: a claim that is present
+      -- decides; only its absence lets the provider-level flag speak.
+      bPhoneTrusted  := coalesce(lower(jClaims->>'phone_trusted') IN ('true', 't', '1', 'yes', 'on'), false);
+      bPhoneRequired := coalesce(lower(jClaims->>'phone_required') IN ('true', 't', '1', 'yes', 'on'), false);
+
+      vPhoneVerified := lower(jPayload->>coalesce(jClaims->>'phone_verified', 'phone_number_verified'));
+
+      IF vPhoneVerified IS NULL THEN
+        bPhoneConfirmed := bPhoneTrusted;
+      ELSE
+        bPhoneConfirmed := vPhoneVerified IN ('true', 't', '1', 'yes', 'on');
+      END IF;
+
+      -- An unconfirmed number is neither stored nor used to find anyone.
+      IF NOT bPhoneConfirmed THEN
+        vPhone := null;
+      END IF;
+
+      bPhoneConfirmed := vPhone IS NOT NULL;
+
+      IF bPhoneRequired AND NOT bPhoneConfirmed THEN
+        PERFORM PhoneNotConfirmed();
+      END IF;
+
+      profile.phone_verified := false;
+
       -- Locale arrives as `ru`, as `ru-RU`, or not at all. GetLocale answers
       -- NULL to a code it does not know, which would leave the profile without
       -- one -- so fall back to the project's.
@@ -522,6 +604,38 @@ BEGIN
           SELECT id INTO uUserId FROM db.user WHERE email = account.email;
         END IF;
 
+        -- The same by phone number, under a stricter gate: the provider
+        -- confirmed the number AND the account holding it confirmed it too, in
+        -- this scope. Anything less is the takeover the address rule above
+        -- exists to prevent. db.user(phone) is unique, so at most one holder.
+        IF bPhoneConfirmed THEN
+          SELECT u.id, u.type, u.email, coalesce(p.phone_verified, false)
+            INTO uPhoneUserId, vPhoneUserType, vPhoneUserEmail, bPhoneUserVerified
+            FROM db.user u LEFT JOIN db.profile p ON p.userid = u.id AND p.scope = uScope
+           WHERE u.phone = vPhone;
+
+          IF uPhoneUserId IS NOT NULL AND vPhoneUserType = 'U' AND bPhoneUserVerified THEN
+            -- An account already found by a confirmed address stays the one
+            -- linked, as before this branch existed: the number only adds a
+            -- way in where the address found nobody.
+            IF uUserId IS NULL THEN
+              -- Never merged automatically: a different confirmed address on
+              -- the token, or another identity of this provider already on
+              -- the account, means the two may not be the same person.
+              IF profile.email_verified AND account.email IS NOT NULL AND vPhoneUserEmail IS NOT NULL AND lower(vPhoneUserEmail) IS DISTINCT FROM lower(account.email) THEN
+                PERFORM AccountConflict('the account with this phone number has another e-mail address');
+              END IF;
+
+              IF EXISTS (SELECT FROM db.auth a INNER JOIN oauth2.audience au ON au.id = a.audience
+                          WHERE a.userid = uPhoneUserId AND au.provider = nProvider) THEN
+                PERFORM AccountConflict('the account with this phone number is linked to another identity of this provider');
+              END IF;
+
+              uUserId := uPhoneUserId;
+            END IF;
+          END IF;
+        END IF;
+
         -- Tested on uUserId rather than FOUND: the SELECT above is conditional,
         -- and would leave FOUND from whatever ran before it.
         IF uUserId IS NULL THEN
@@ -546,6 +660,14 @@ BEGIN
           -- oauth2.provider_claim. Not built until something needs it.
           IF NOT profile.email_verified THEN
             account.email := null;
+          END IF;
+
+          -- The number goes onto the new account only confirmed and free: a
+          -- number already held belongs to its holder (unique, and the holder
+          -- may confirm it later by SMS); an unconfirmed one was dropped above.
+          IF bPhoneConfirmed AND uPhoneUserId IS NULL THEN
+            account.phone := vPhone;
+            profile.phone_verified := true;
           END IF;
 
           -- db.user(type, username) is unique too, and the local part of an
