@@ -292,6 +292,29 @@ $$ LANGUAGE sql IMMUTABLE
 --------------------------------------------------------------------------------
 
 /**
+ * @brief Is the row held back by the order of its key: the key has a taken row, or a waiting row of a
+ *        higher priority, or of the same priority and a lower id. Only the ordered channels (key, route)
+ *        ask it, for a row with a key.
+ * @param {notify.queue} q - The row
+ * @return {boolean}
+ * @since 1.2.67
+ */
+CREATE OR REPLACE FUNCTION notify.key_busy (
+  q             notify.queue
+) RETURNS       boolean
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM notify.queue p
+     WHERE p.channel = q.channel AND p.key = q.key AND p.id <> q.id AND p.state < 2
+       AND (p.state = 1 OR p.priority > q.priority OR (p.priority = q.priority AND p.id < q.id))
+  );
+$$ LANGUAGE sql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+
+/**
  * @brief Wake the addressee of the next waiting row of the same key after one of them
  *        was settled. The addressee is worked out again: for a route it may have
  *        changed since the row was written.
@@ -315,13 +338,14 @@ BEGIN
 
   -- only an ordered channel (key, route) holds a row back behind another one.
   -- A row somebody is already working on (locked) is theirs: skipped.
+  -- the next one is the one notify.take hands out next: the highest priority, then the lowest id.
   SELECT q.id, q.target, c.affinity, c.target_fn, c.alive INTO r
     FROM notify.queue q
          INNER JOIN notify.channel c ON c.code = q.channel AND c.affinity <> 'any'
    WHERE q.channel = pChannel
      AND q.key = pKey
      AND q.state = 0
-   ORDER BY q.id
+   ORDER BY q.priority DESC, q.id
    LIMIT 1
      FOR UPDATE OF q SKIP LOCKED;
 
@@ -448,6 +472,9 @@ $$ LANGUAGE plpgsql
  * @param {interval} pExpire - How long after the first look the row may still be handed out;
  *        NULL takes the channel's
  * @param {integer} pMaxAttempts - Repeats allowed after the first delivery; NULL takes the channel's
+ * @param {integer} pPriority - Order inside the key of an ordered channel (key, route): a waiting row of a
+ *        higher priority is handed out before the waiting rows of a lower one, written earlier or not; a row
+ *        already taken is never overtaken. NULL or 0 -- the usual order of the key, by id
  * @return {bigint} - The row for a single channel (an existing one for a duplicate of a dedupe
  *         channel); NULL when the channel is a plain broadcast
  * @since 1.2.37
@@ -457,7 +484,8 @@ CREATE OR REPLACE FUNCTION notify.send (
   pPayload      text,
   pKey          text DEFAULT null,
   pExpire       interval DEFAULT null,
-  pMaxAttempts  integer DEFAULT null
+  pMaxAttempts  integer DEFAULT null,
+  pPriority     integer DEFAULT null
 ) RETURNS       bigint
 AS $$
 DECLARE
@@ -493,10 +521,10 @@ BEGIN
 
   -- a negative number of repeats is "none": the CHECK of the queue would refuse it, and the
   -- producer would be rolled back for a number it passes through (http.request has no CHECK).
-  INSERT INTO notify.queue (channel, payload, key, expire, max_attempts, dedupe, target)
+  INSERT INTO notify.queue (channel, payload, key, expire, max_attempts, dedupe, target, priority)
   SELECT pChannel, pPayload, pKey, pExpire,
          CASE WHEN pMaxAttempts < 0 THEN 0 ELSE pMaxAttempts END,
-         (d.dedupe AND pKey IS NOT NULL), nTarget
+         (d.dedupe AND pKey IS NOT NULL), nTarget, coalesce(pPriority, 0)
     FROM notify.channel d
    WHERE d.code = pChannel
   ON CONFLICT (channel, key) WHERE dedupe DO NOTHING
@@ -686,6 +714,10 @@ $$ LANGUAGE sql STABLE
  * @return {SETOF record} - (payload, key, token, attempts) when the row is the subscriber's to
  *         work on; NO ROWS when it is not (somebody else's, taken, waiting for an earlier row
  *         of its key, or closed here as expired) -- nothing to do
+ * @note On an ordered channel a take of a row whose key looks free holds a lock of the key to the end
+ *       of the caller's transaction. Call it in a transaction of its own (autocommit): a transaction that
+ *       goes on after it holds back every take of that key, and two that take rows of two keys in
+ *       opposite orders deadlock.
  * @since 1.2.37
  */
 CREATE OR REPLACE FUNCTION notify.take (
@@ -744,13 +776,24 @@ BEGIN
     RETURN;
   END IF;
 
-  -- order: a row waits for an earlier unconfirmed row of its key
-  IF c.affinity <> 'any' AND q.key IS NOT NULL AND EXISTS (
-       SELECT 1 FROM notify.queue p
-        WHERE p.channel = q.channel AND p.key = q.key AND p.id < q.id AND p.state < 2
-     )
-  THEN
-    RETURN;
+  -- order: one taken row per key at a time; a row waits while its key has a taken row, or a waiting
+  -- row of a higher priority, or of the same priority and a lower id. A priority lets a row pass the
+  -- waiting rows written before it, so "the key is free" is no longer read off the earlier rows alone:
+  -- two takes of two rows of one key could each see the other row waiting (its take not committed)
+  -- and both take. The check therefore runs under a lock of the key held to the end of the
+  -- transaction: the second take waits for the first and reads what it committed. A row seen held
+  -- back without the lock returns at once (as before priorities): the lock is taken only when the
+  -- key looks free, and the check is made again under it.
+  IF c.affinity <> 'any' AND q.key IS NOT NULL THEN
+    IF notify.key_busy(q) THEN
+      RETURN;
+    END IF;
+
+    PERFORM pg_advisory_xact_lock(hashtextextended('notify.queue:' || q.channel || ':' || q.key, 0));
+
+    IF notify.key_busy(q) THEN
+      RETURN;
+    END IF;
   END IF;
 
   -- the addressee
@@ -1032,7 +1075,9 @@ BEGIN
 
     -- the first waiting row of every key (a row without a key stands alone), less those that need
     -- nothing now: seen, addressed to the right subscriber, and inside the grace or woken less than
-    -- 3/4 sweep_every ago. Oldest first, up to the limit.
+    -- 3/4 sweep_every ago. Oldest first, up to the limit. The first row is the one notify.take hands
+    -- out next: none while the key has a taken row (it sorts first and is not waiting), else the
+    -- highest priority, then the lowest id.
     SELECT array_agg(h.id ORDER BY h.id) INTO aHeads
       FROM (
         SELECT f.id
@@ -1040,7 +1085,7 @@ BEGIN
             SELECT DISTINCT ON (key, CASE WHEN key IS NULL THEN id END) id, state, key, target, seen, woken
               FROM notify.queue
              WHERE channel = c.code AND state < 2
-             ORDER BY key, CASE WHEN key IS NULL THEN id END, id
+             ORDER BY key, CASE WHEN key IS NULL THEN id END, state DESC, priority DESC, id
           ) f
           LEFT JOIN unnest(aKeys, aHolders) AS u(k, h) ON u.k = f.key
          WHERE f.state = 0
@@ -1284,8 +1329,8 @@ $$ LANGUAGE plpgsql
  * @brief Work out again the addressee of the waiting rows of a key and wake the new one.
  *        A configuration calls it when the answer of target_fn for the key changed (a
  *        route was written, a holder moved): the rows do not wait for the next tick
- *        of the sweep. Only the first waiting row is woken: the others of the key
- *        follow it in order (notify.take).
+ *        of the sweep. Only the first waiting row (the highest priority, then the lowest
+ *        id) is woken: the others of the key follow it in order (notify.take).
  * @param {text} pChannel - Channel
  * @param {text} pKey - Key
  * @return {integer} - Waiting rows whose addressee changed
@@ -1319,7 +1364,7 @@ BEGIN
   FOR q IN
     SELECT id, target FROM notify.queue
      WHERE channel = c.code AND key = pKey AND state = 0
-     ORDER BY id
+     ORDER BY priority DESC, id
        FOR UPDATE SKIP LOCKED
   LOOP
     nFirst := coalesce(nFirst, q.id);
@@ -1363,7 +1408,7 @@ BEGIN
 END $$;
 
 GRANT EXECUTE ON FUNCTION
-  notify.send(text, text, text, interval, integer),
+  notify.send(text, text, text, interval, integer, integer),
   notify.subscribe(text, text, text, text, integer),
   notify.heartbeat(integer, integer),
   notify.drain(integer),

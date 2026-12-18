@@ -59,7 +59,8 @@ BEGIN
   -- inside create.psql (the patch has no transaction). Skipping the module and
   -- replacing the trigger functions would point every producer at a notify.send
   -- that does not exist.
-  IF present = 3 AND to_regprocedure('notify.send(text, text, text, interval, integer)') IS NULL THEN
+  -- Any form of notify.send counts: a later create.psql carries a later signature (P00000064).
+  IF present = 3 AND NOT EXISTS (SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'notify' AND p.proname = 'send') THEN
     RAISE EXCEPTION 'The module "notify" is half installed here (3 tables, no notify.send)'
       USING HINT = 'DROP SCHEMA notify CASCADE and run this patch again.';
   END IF;

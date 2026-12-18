@@ -190,7 +190,10 @@ CREATE TABLE notify.queue (
   attempts        integer NOT NULL DEFAULT 0,
   error           text,
   created         timestamptz NOT NULL DEFAULT clock_timestamp(),
-  done            timestamptz
+  done            timestamptz,
+  -- the order inside a key (key, route): the waiting row of the highest priority goes first, the
+  -- lowest id among equals; a row that is taken is never overtaken. 0 for every producer that names none.
+  priority        integer NOT NULL DEFAULT 0
 );
 
 COMMENT ON TABLE notify.queue IS 'Delivery rows of single channels: who took it, under which token, how many times, why it was closed.';
@@ -200,6 +203,7 @@ COMMENT ON COLUMN notify.queue.token IS 'Taken under this token; notify.ack and 
 COMMENT ON COLUMN notify.queue.seen IS 'First observation by a subscriber; grace and expire count from it, not from created.';
 COMMENT ON COLUMN notify.queue.woken IS 'The last wake-up sent for the row after its first (sweep, repeat, next of a key, retarget); the sweep does not say a waiting row again for 3/4 of channel.sweep_every after it, and says it to one subscriber, the next in the ring.';
 COMMENT ON COLUMN notify.queue.attempts IS 'Deliveries so far (a take is one).';
+COMMENT ON COLUMN notify.queue.priority IS 'Order inside a key of an ordered channel: no taken row of the key, then the highest priority, then the lowest id. Default 0.';
 COMMENT ON COLUMN notify.queue.dedupe IS 'Copied from the channel at insert: a row of a dedupe channel is unique by (channel, key).';
 
 CREATE INDEX queue_pending ON notify.queue (channel, id) WHERE state < 2;
