@@ -3798,7 +3798,8 @@ $$ LANGUAGE plpgsql
  * @param {varchar} pSession - Session code (defaults to current session)
  * @return {void}
  * @throws ACCESS_DENIED if caller lacks substitute permission, or a public-application session names another target
- * @throws ERR-40300 if password verification fails
+ * @throws ERR-40300 if password verification fails, and for nothing else:
+ *         the route /su counts this error as a wrong password (api.su)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION SubstituteUser (
@@ -7677,16 +7678,20 @@ $$ LANGUAGE plpgsql STABLE
 -- SignInRouteFailed -----------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
- * @brief Records a failed sign-in by the route /sign/in. The route raises its
- *        failure (ERR-401-002), the handler of api.run rolls back what SignIn
- *        recorded, and calls this to record it again. The address is the
- *        client host of the request (SetClientHost), never one of the payload.
+ * @brief Records a failed sign-in by a route that checks a password. The
+ *        route raises its failure, the handler of api.run rolls back what was
+ *        recorded, and calls this to record it again:
+ *          /sign/in - ERR-401-002, counted for the username of the payload;
+ *          /su      - ERR-403-000 (the password of the session's own user did
+ *                     not match, SubstituteUser), counted for that user.
+ *        The address is the client host of the request (SetClientHost), never
+ *        one of the payload.
  * @param {text} pPath - The path of the request
  * @param {jsonb} pPayload - The request payload (username)
  * @param {text} pErrorId - Error identifier of the failure (ParseMessage)
  * @param {text} pMessage - Error message
  * @return {void}
- * @see SignInFailed, ApiRoute
+ * @see SignInFailed, ApiRoute, SubstituteUser
  * @since 1.2.63
  */
 CREATE OR REPLACE FUNCTION SignInRouteFailed (
@@ -7696,9 +7701,21 @@ CREATE OR REPLACE FUNCTION SignInRouteFailed (
   pMessage      text
 ) RETURNS       void
 AS $$
+DECLARE
+  vRoute        text;
+  vUserName     text;
 BEGIN
-  IF ApiRoute(pPath) = '/sign/in' AND pErrorId = 'ERR-401-002' AND jsonb_typeof(pPayload) = 'object' THEN
+  vRoute := ApiRoute(pPath);
+
+  IF vRoute = '/sign/in' AND pErrorId = 'ERR-401-002' AND jsonb_typeof(pPayload) = 'object' THEN
     PERFORM SignInFailed(NULLIF(pPayload->>'username', ''), null, pMessage);
+  ELSIF vRoute = '/su' AND pErrorId = 'ERR-403-000' THEN
+    -- the password /su checks is the one of the session's own user (suid)
+    vUserName := session_username();
+
+    IF vUserName IS NOT NULL THEN
+      PERFORM SignInFailed(vUserName, null, pMessage);
+    END IF;
   END IF;
 END;
 $$ LANGUAGE plpgsql

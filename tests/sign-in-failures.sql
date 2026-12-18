@@ -1,7 +1,7 @@
 -- Run as kernel on a disposable initialized database with an internal browser client.
 -- Failed sign-ins: the account counter and lock on every road (SignIn as the token
--- grant calls it, /sign/in, HTTP Basic), its reset by a successful login, and the
--- automatic block of an address by db.iptable.
+-- grant calls it, /sign/in, HTTP Basic, the password of /su), its reset by a
+-- successful login, and the automatic block of an address by db.iptable.
 -- One transaction: a daemon entry leaves its client host set (SetClientHost is
 -- transaction-local), so the test clears it after each one.
 \set ON_ERROR_STOP on
@@ -21,6 +21,13 @@ DECLARE
   locked timestamptz;
   entry integer;
   manual integer;
+  su_id uuid;
+  su_session text;
+  su_right_id uuid;
+  su_right_session text;
+  su_batch_id uuid;
+  su_batch_session text;
+  batch jsonb;
 BEGIN
   SELECT a.id INTO STRICT audience_id
     FROM oauth2.audience a JOIN oauth2.application p ON p.id = a.application
@@ -131,6 +138,72 @@ BEGIN
     PERFORM SignIn(CreateSystemOAuth2(), 'signin_ro', 'wrong', 'probe', '10.0.0.5');
   END LOOP;
   ASSERT EXISTS (SELECT FROM db.iptable WHERE userid = readonly_id AND addr = '10.0.0.5'), 'C7 address outside the list blocked';
+
+  -- C11. /api/v1/su: a wrong password of the session's own user is a failed sign-in of that user, recorded again
+  -- after the rollback of the route, and counted by the client address: the 5th locks the account, and the
+  -- locked account's session is refused from then on.
+  su_id := CreateUser('signin_su', 'right-password', 'su probe', pPasswordChange => false);
+  su_session := GetSession(su_id, CreateOAuth2(audience_id, ARRAY[scope_code], 'online', null, null),
+                           'sign-in test', '127.0.0.1', true, false);
+  FOR i IN 1..5 LOOP
+    SELECT r INTO answer FROM daemon.session_fetch(su_session, session_secret(su_session), 'POST', '/api/v1/su',
+           '{"username":"signin_probe","password":"wrong"}', 'probe', '10.0.0.8') AS r;
+    PERFORM set_config('daemon.client_host', '', true);
+    ASSERT answer->'error'->>'error' = 'ERR-403-000', format('C11 /su refused (%s): %s', i, answer);
+  END LOOP;
+  SELECT max(input_error) INTO n FROM db.profile WHERE userid = su_id;
+  ASSERT n = 5, format('C11 /su failures counted: %s', n);
+  ASSERT (SELECT lock_date FROM db.user WHERE id = su_id) > now(), 'C11 account locked after 5 failures';
+  SELECT count(*) INTO n FROM db.log WHERE scope = 'auth' AND event = 'failure' AND username = 'signin_su' AND text = '10.0.0.8';
+  ASSERT n = 5, format('C11 /su failures counted by the client address: %s', n);
+  ASSERT (SELECT userid FROM db.session WHERE code = su_session) = su_id, 'C11 the session keeps its user';
+  SELECT r INTO answer FROM daemon.session_fetch(su_session, session_secret(su_session), 'POST', '/api/v1/su',
+         '{"username":"signin_probe","password":"right-password"}', 'probe', '10.0.0.8') AS r;
+  PERFORM set_config('daemon.client_host', '', true);
+  ASSERT answer->'error'->>'code' = '401', format('C11 the locked account''s session refused: %s', answer);
+  ASSERT (SELECT userid FROM db.session WHERE code = su_session) = su_id, 'C11 nothing substituted while locked';
+  -- the address threshold (8) counts /su failures with the others: three more from 10.0.0.8 deny the address
+  FOR i IN 1..3 LOOP
+    PERFORM SignIn(CreateSystemOAuth2(), 'signin_su', 'wrong', 'probe', '10.0.0.8');
+  END LOOP;
+  ASSERT EXISTS (SELECT FROM db.iptable WHERE userid = su_id AND type = 'D' AND addr = '10.0.0.8' AND range = 1),
+         'C11 address denied at the threshold';
+
+  -- C12. The right password of /su counts nothing and resets nothing.
+  su_right_id := CreateUser('signin_su_right', 'right-password', 'su probe', pPasswordChange => false);
+  su_right_session := GetSession(su_right_id, CreateOAuth2(audience_id, ARRAY[scope_code], 'online', null, null),
+                                 'sign-in test', '127.0.0.1', true, false);
+  SELECT r INTO answer FROM daemon.session_fetch(su_right_session, session_secret(su_right_session), 'POST', '/api/v1/su',
+         '{"username":"signin_su_right","password":"wrong"}', 'probe', '10.0.0.10') AS r;
+  PERFORM set_config('daemon.client_host', '', true);
+  SELECT count(*) INTO n FROM db.log WHERE scope = 'auth' AND event = 'failure' AND text = '10.0.0.10';
+  ASSERT n = 1, format('C12 one failure from the address: %s', n);
+  SELECT r INTO answer FROM daemon.session_fetch(su_right_session, session_secret(su_right_session), 'POST', '/api/v1/su',
+         '{"username":"signin_probe","password":"right-password"}', 'probe', '10.0.0.10') AS r;
+  PERFORM set_config('daemon.client_host', '', true);
+  ASSERT answer->>'success' = 'true', format('C12 /su passed: %s', answer);
+  ASSERT (SELECT userid FROM db.session WHERE code = su_right_session) = GetUser('signin_probe'), 'C12 substituted';
+  SELECT max(input_error) INTO n FROM db.profile WHERE userid = su_right_id;
+  ASSERT n = 1, format('C12 counter unchanged by the right password: %s', n);
+  SELECT count(*) INTO n FROM db.log WHERE scope = 'auth' AND event = 'failure' AND text = '10.0.0.10';
+  ASSERT n = 1, format('C12 no failure recorded for the right password: %s', n);
+
+  -- C13. A /run batch of guesses stops at the lock: the right password after five wrong ones substitutes
+  -- nobody, and the guesses past the lock are refused before their password is checked.
+  su_batch_id := CreateUser('signin_su_batch', 'right-password', 'su probe', pPasswordChange => false);
+  su_batch_session := GetSession(su_batch_id, CreateOAuth2(audience_id, ARRAY[scope_code], 'online', null, null),
+                                 'sign-in test', '127.0.0.1', true, false);
+  SELECT jsonb_agg('{"path":"/api/v1/su","payload":{"username":"signin_probe","password":"wrong"}}'::jsonb) INTO batch
+    FROM generate_series(1, 7);
+  batch := batch || '[{"path":"/api/v1/su","payload":{"username":"signin_probe","password":"right-password"}}]'::jsonb;
+  SELECT json_agg(r) INTO answer FROM daemon.session_fetch(su_batch_session, session_secret(su_batch_session), 'POST',
+         '/api/v1/run', batch, 'probe', '10.0.0.11') AS r;
+  PERFORM set_config('daemon.client_host', '', true);
+  ASSERT (SELECT userid FROM db.session WHERE code = su_batch_session) = su_batch_id,
+         format('C13 nothing substituted past the lock: %s', answer->-1);
+  SELECT max(input_error) INTO n FROM db.profile WHERE userid = su_batch_id;
+  ASSERT n = 5, format('C13 only the guesses before the lock counted: %s', n);
+  ASSERT (answer->-1->'payload'->0->'error'->>'error') = 'ERR-401-002', format('C13 last refused as locked: %s', answer->-1);
 
   -- C10. A malformed client host does not turn the refusal into an error.
   PERFORM set_config('daemon.client_host', 'not-an-address', true);

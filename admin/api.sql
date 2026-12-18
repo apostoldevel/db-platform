@@ -194,11 +194,21 @@ $$ LANGUAGE plpgsql
  *        The administrator only; the substitute bit alone does not let a caller in. The subject is
  *        the effective user (IsAdmin()): a session substituted to an administrator passes.
  *        A kernel connection is not refused.
+ *
+ *        The password checked is the one of the session's own user (suid), so
+ *        a wrong one through the route /su counts as a failed sign-in of that
+ *        user by the client address (SignInRouteFailed): five lock the account,
+ *        and with it every session of the account. Like a sign-in, the route is
+ *        refused while the account is locked or its client address is denied,
+ *        before the password is checked: the guesses of one request (a /run
+ *        batch) stop at the lock. Direct calls of SubstituteUser count nothing.
  * @param {text} pUserName - User name to substitute
  * @param {text} pPassword - Current user password
  * @return {void}
  * @throws AccessDenied - When the caller is not an administrator
- * @see SubstituteUser
+ * @throws UserTempLockError - While the session's own user is locked
+ * @throws LoginIpTableError - When the client address is denied to that user
+ * @see SubstituteUser, SignInRouteFailed
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.su (
@@ -206,9 +216,27 @@ CREATE OR REPLACE FUNCTION api.su (
   pPassword     text
 ) RETURNS       void
 AS $$
+DECLARE
+  uUserId       uuid;
+  dtLock        timestamptz;
+  vHost         inet;
 BEGIN
   IF session_user <> 'kernel' AND NOT IsAdmin() THEN
     PERFORM AccessDenied();
+  END IF;
+
+  uUserId := session_userid();
+
+  SELECT lock_date INTO dtLock FROM db.user WHERE id = uUserId;
+
+  IF dtLock IS NOT NULL AND dtLock >= now() THEN
+    PERFORM UserTempLockError(dtLock);
+  END IF;
+
+  vHost := SignInHost(null);
+
+  IF vHost IS NOT NULL AND NOT CheckIPTable(uUserId, vHost) THEN
+    PERFORM LoginIpTableError(vHost);
   END IF;
 
   PERFORM SubstituteUser(pUserName, pPassword);
