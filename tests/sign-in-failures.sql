@@ -89,12 +89,22 @@ BEGIN
   ASSERT answer->'error'->>'code' = '401', format('C4 body host does not lift the block: %s', answer);
   PERFORM set_config('daemon.client_host', '', true);
 
-  -- C9. Nor does a host named in a sign-in nested in a batch (/run).
+  -- C9. A sign-in nested in a batch (/run) is refused unrun, the right password too: no session, no failure.
+  SELECT count(*) INTO n FROM db.session WHERE userid = readonly_id;
   SELECT r INTO answer FROM daemon.session_fetch(admin_session, session_secret(admin_session), 'POST', '/api/v1/run',
-         '[{"path":"/api/v1/sign/in","payload":{"username":"signin_ro","password":"right-password","host":"10.0.0.9"}}]', 'probe', '10.0.0.1') AS r;
+         '[{"path":"/api/v1/sign/in","payload":{"username":"signin_ro","password":"right-password","host":"10.0.0.9"}}]', 'probe', '10.0.0.12') AS r;
   PERFORM set_config('daemon.client_host', '', true);
-  ASSERT NOT EXISTS (SELECT FROM db.session WHERE userid = readonly_id AND host = '10.0.0.9'),
-         format('C9 nested sign-in does not choose its address: %s', answer);
+  ASSERT answer->'payload'->0->'error'->>'error' = 'ERR-400-001', format('C9 nested sign-in refused: %s', answer);
+  ASSERT (SELECT count(*) FROM db.session WHERE userid = readonly_id) = n, format('C9 no session from a batch: %s', answer);
+  ASSERT NOT EXISTS (SELECT FROM db.log WHERE scope = 'auth' AND text = '10.0.0.12'), 'C9 nothing recorded for the address';
+  -- control: the same sign-in as a request of its own opens a session (rolled back)
+  BEGIN
+    SELECT r INTO answer FROM daemon.session_fetch(admin_session, session_secret(admin_session), 'POST', '/api/v1/sign/in',
+           '{"username":"signin_ro","password":"right-password"}', 'probe', '10.0.0.12') AS r;
+    ASSERT (SELECT count(*) FROM db.session WHERE userid = readonly_id) = n + 1, format('C9 control: a session opened: %s', answer);
+    RAISE EXCEPTION USING ERRCODE = 'P0099', MESSAGE = 'C9 control rolled back';
+  EXCEPTION WHEN SQLSTATE 'P0099' THEN NULL;
+  END;
 
   -- C5. The block expires: its log record older than the block period.
   UPDATE db.log SET datetime = datetime - interval '1 hour' WHERE scope = 'auth' AND event = 'block' AND username = 'signin_ro';
@@ -188,22 +198,34 @@ BEGIN
   SELECT count(*) INTO n FROM db.log WHERE scope = 'auth' AND event = 'failure' AND text = '10.0.0.10';
   ASSERT n = 1, format('C12 no failure recorded for the right password: %s', n);
 
-  -- C13. A /run batch of guesses stops at the lock: the right password after five wrong ones substitutes
-  -- nobody, and the guesses past the lock are refused before their password is checked.
+  -- C13. /su and /sign/in inside a /run batch are refused unrun, in every spelling the dispatcher accepts: a failure
+  -- they recorded would be rolled back with a batch that fails later. The counter stays untouched, nobody is
+  -- substituted; the other elements of the batch run as before.
   su_batch_id := CreateUser('signin_su_batch', 'right-password', 'su probe', pPasswordChange => false);
   su_batch_session := GetSession(su_batch_id, CreateOAuth2(audience_id, ARRAY[scope_code], 'online', null, null),
                                  'sign-in test', '127.0.0.1', true, false);
   SELECT jsonb_agg('{"path":"/api/v1/su","payload":{"username":"signin_probe","password":"wrong"}}'::jsonb) INTO batch
     FROM generate_series(1, 7);
-  batch := batch || '[{"path":"/api/v1/su","payload":{"username":"signin_probe","password":"right-password"}}]'::jsonb;
+  batch := batch || '[{"key":"whoami","path":"/api/v1/whoami","payload":{}},
+                      {"path":"/api/v1//SU/","payload":{"username":"signin_probe","password":"wrong"}},
+                      {"path":"/api/v1/Sign/In","payload":{"username":"signin_su_batch","password":"wrong"}},
+                      {"path":"/api/v1/run","payload":[{"path":"/api/v1/su","payload":{"username":"signin_probe","password":"wrong"}}]},
+                      {"path":"/api/v1/su","payload":{"username":"signin_probe","password":"right-password"}}]'::jsonb;
   SELECT json_agg(r) INTO answer FROM daemon.session_fetch(su_batch_session, session_secret(su_batch_session), 'POST',
          '/api/v1/run', batch, 'probe', '10.0.0.11') AS r;
   PERFORM set_config('daemon.client_host', '', true);
-  ASSERT (SELECT userid FROM db.session WHERE code = su_batch_session) = su_batch_id,
-         format('C13 nothing substituted past the lock: %s', answer->-1);
-  SELECT max(input_error) INTO n FROM db.profile WHERE userid = su_batch_id;
-  ASSERT n = 5, format('C13 only the guesses before the lock counted: %s', n);
-  ASSERT (answer->-1->'payload'->0->'error'->>'error') = 'ERR-401-002', format('C13 last refused as locked: %s', answer->-1);
+  ASSERT json_array_length(answer) = 12, format('C13 one answer per element: %s', answer);
+  SELECT count(*) INTO n FROM json_array_elements(answer) AS a
+   WHERE a->>'key' IS DISTINCT FROM 'whoami' AND a->>'path' NOT ILIKE '%/run'
+     AND a->'payload'->0->'error'->>'error' = 'ERR-400-001' AND json_array_length(a->'payload') = 1;
+  ASSERT n = 10, format('C13 every /su and /sign/in element refused: %s of 10: %s', n, answer);
+  ASSERT (SELECT a->'payload'->0->'payload'->0->'error'->>'error' FROM json_array_elements(answer) AS a
+           WHERE a->>'path' ILIKE '%/run') = 'ERR-400-001', 'C13 /su in a nested batch refused';
+  ASSERT (SELECT a->'payload'->0->>'userid' FROM json_array_elements(answer) AS a WHERE a->>'key' = 'whoami') = su_batch_id::text,
+         'C13 another route of the batch runs as before';
+  ASSERT (SELECT userid FROM db.session WHERE code = su_batch_session) = su_batch_id, 'C13 nothing substituted';
+  ASSERT NOT EXISTS (SELECT FROM db.profile WHERE userid = su_batch_id AND input_error <> 0), 'C13 counter untouched';
+  ASSERT NOT EXISTS (SELECT FROM db.log WHERE scope = 'auth' AND text = '10.0.0.11'), 'C13 no failure recorded';
 
   -- C10. A malformed client host does not turn the refusal into an error.
   PERFORM set_config('daemon.client_host', 'not-an-address', true);

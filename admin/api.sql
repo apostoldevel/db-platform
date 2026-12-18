@@ -200,8 +200,9 @@ $$ LANGUAGE plpgsql
  *        user by the client address (SignInRouteFailed): five lock the account,
  *        and with it every session of the account. Like a sign-in, the route is
  *        refused while the account is locked or its client address is denied,
- *        before the password is checked: the guesses of one request (a /run
- *        batch) stop at the lock. Direct calls of SubstituteUser count nothing.
+ *        before the password is checked: the attempts stop at the lock. The
+ *        route runs only as a request of its own: inside a /run batch it is
+ *        refused unrun. Direct calls of SubstituteUser count nothing.
  * @param {text} pUserName - User name to substitute
  * @param {text} pPassword - Current user password
  * @return {void}

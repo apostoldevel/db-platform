@@ -23,6 +23,10 @@ DECLARE
   arJson        json[];
 
   arKeys        text[];
+
+  nErrorCode    integer;
+  vErrorId      text;
+  vErrorMessage text;
 BEGIN
   IF NULLIF(pPath, '') IS NULL THEN
     PERFORM RouteIsEmpty();
@@ -136,10 +140,20 @@ BEGIN
     IF jsonb_typeof(pPayload) = 'array' THEN
       FOR r IN SELECT * FROM jsonb_to_recordset(pPayload) AS x(key text, method text, path text, payload jsonb)
       LOOP
-        FOR e IN SELECT * FROM api.run(coalesce(r.method, 'POST'), r.path, r.payload)
-        LOOP
-          arJson := array_append(arJson, (row_to_json(e)->>'run')::json);
-        END LOOP;
+        -- A route that checks a password is refused inside a batch, unrun: the
+        -- failed sign-in it records belongs to the transaction of the batch and
+        -- would be rolled back with it. It runs only as a request of its own.
+        -- ApiRoute reads the path more loosely than the dispatcher (case, no
+        -- /api/v1 prefix): such spellings are refused too, never run.
+        IF ApiRoute(r.path) IN ('/sign/in', '/su') THEN
+          SELECT * INTO nErrorCode, vErrorMessage, vErrorId FROM ParseMessage(GetExceptionStr(400, 1));
+          arJson := ARRAY[json_build_object('error', json_build_object('code', coalesce(nullif(nErrorCode, -1), 500), 'error', vErrorId, 'message', vErrorMessage))];
+        ELSE
+          FOR e IN SELECT * FROM api.run(coalesce(r.method, 'POST'), r.path, r.payload)
+          LOOP
+            arJson := array_append(arJson, (row_to_json(e)->>'run')::json);
+          END LOOP;
+        END IF;
 
         RETURN NEXT jsonb_build_object('key', coalesce(r.key, IntToStr(nKey)), 'method', coalesce(r.method, 'POST'), 'path', r.path, 'payload', array_to_json(arJson)::jsonb);
 
