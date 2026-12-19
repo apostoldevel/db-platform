@@ -517,6 +517,18 @@ BEGIN
     RETURN NULL;
   END IF;
 
+  -- Keep a route change from missing this uncommitted row. Wait before
+  -- resolving the holder so READ COMMITTED sees a change that won the lock.
+  IF c.affinity = 'route' AND pKey IS NOT NULL THEN
+    BEGIN
+      PERFORM pg_advisory_xact_lock_shared(hashtextextended('notify.route:' || pChannel || ':' || pKey, 0));
+    EXCEPTION
+    WHEN OTHERS THEN
+      -- Preserve the producer's transaction. The sweep can still repair the address.
+      NULL;
+    END;
+  END IF;
+
   nTarget := notify.pick_target(pChannel, c.affinity, pKey, c.target_fn, c.alive);
 
   -- a negative number of repeats is "none": the CHECK of the queue would refuse it, and the
@@ -1356,6 +1368,12 @@ BEGIN
 
   IF NOT FOUND THEN
     RETURN 0;
+  END IF;
+
+  -- Wait for earlier sends to commit before looking up the new holder
+  -- and scanning the waiting rows. Later sends wait for this route change.
+  IF c.affinity = 'route' THEN
+    PERFORM pg_advisory_xact_lock(hashtextextended('notify.route:' || pChannel || ':' || pKey, 0));
   END IF;
 
   nTarget := notify.pick_target(c.code, c.affinity, pKey, c.target_fn, c.alive);
