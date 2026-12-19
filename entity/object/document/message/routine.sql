@@ -467,7 +467,7 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
--- SendSMSToPhone ---------------------------------------------------------------------
+-- MtsSendSMS ---------------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
  * @brief Queue an SMS to a phone number via the MTS Omnichannel API.
@@ -476,9 +476,8 @@ $$ LANGUAGE plpgsql
  * @param {text} pMessage - SMS text content
  * @param {text} pPhone - Target phone number
  * @return {uuid} - HTTP fetch message identifier, or NULL on failure
- * @since 1.2.49
  */
-CREATE OR REPLACE FUNCTION SendSMSToPhone (
+CREATE OR REPLACE FUNCTION MtsSendSMS (
   pParent       uuid,
   pProfile      text,
   pMessage      text,
@@ -523,11 +522,39 @@ $$ LANGUAGE plpgsql
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;
 
+REVOKE ALL ON FUNCTION MtsSendSMS(uuid, text, text, text) FROM PUBLIC;
+
+--------------------------------------------------------------------------------
+-- SendSMSToPhone ---------------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Queue an SMS to a phone number through the configured provider.
+ * @param {uuid} pParent - Parent object reference
+ * @param {text} pProfile - SMS sender address
+ * @param {text} pMessage - SMS text content
+ * @param {text} pPhone - Target phone number
+ * @return {uuid} - HTTP fetch message identifier, or NULL on failure
+ * @since 1.2.49
+ */
+CREATE OR REPLACE FUNCTION SendSMSToPhone (
+  pParent       uuid,
+  pProfile      text,
+  pMessage      text,
+  pPhone        text
+) RETURNS       uuid
+AS $$
+BEGIN
+  RETURN MtsSendSMS(pParent, pProfile, pMessage, pPhone);
+END
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
 --------------------------------------------------------------------------------
 -- SendSMS ---------------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
- * @brief Send an SMS message via the MTS Omnichannel API.
+ * @brief Send an SMS message through the configured provider.
  * @param {uuid} pParent - Parent object reference
  * @param {text} pProfile - SMS sender address
  * @param {text} pMessage - SMS text content
@@ -877,24 +904,11 @@ DECLARE
   uTicket       uuid;
   uMessageId    uuid;
 
-  vAPI          text;
   vCode         text;
-  vToken        text;
   vProfile      text;
   vText         text;
-  vUserAgent    text;
   vMessage      text;
-
-  profile       text;
-  address       text;
-  subject       text;
-
-  headers       jsonb;
-  content       jsonb;
 BEGIN
-  vUserAgent := RegGetValueString('CURRENT_CONFIG', 'CONFIG\CurrentProject', 'Name');
-  vAPI := coalesce(RegGetValueString('CURRENT_CONFIG', 'CONFIG\Service\MTS\API', 'URL'), 'https://omnichannel.mts.ru/http-api/v1');
-  vToken := RegGetValueString('CURRENT_CONFIG', 'CONFIG\Service\MTS\API', 'Token');
   vProfile := RegGetValueString('CURRENT_CONFIG', 'CONFIG\CurrentProject\SMS', 'Address');
   vCode := random_between(100000, 999999)::text;
 
@@ -910,18 +924,7 @@ BEGIN
     vMessage := concat(vMessage, E'\n\n\n\n', pHashCode);
   END IF;
 
-  profile := 'mts';
-  address := '/messages';
-  subject := pPhone;
-
-  content := jsonb_build_object('messages', jsonb_build_array(json_build_object('content', json_build_object('short_text', vMessage), 'to', jsonb_build_array(json_build_object('msisdn', pPhone)))), 'options', json_build_object('from',  json_build_object('sms_address', vProfile)));
-
-  headers := jsonb_build_object('User-Agent', coalesce(vUserAgent, 'Apostol'), 'Accept', 'application/json', 'Content-Type', 'application/json');
-  headers := headers || jsonb_build_object('Authorization', 'Basic ' || vToken);
-
-  uMessageId := http."fetch"(vAPI || '/messages', 'POST', headers, content, 'api.mts_done', 'api.mts_fail', 'mts', profile, address, vMessage, 'curl', jsonb_build_object('session', current_session(), 'user_id', current_userid()));
-
-  PERFORM WriteToEventLog('M', 5003, 'notification.sms', 'send', format('SMS submitted for delivery: %s', uMessageId), uMessageId);
+  uMessageId := SendSMSToPhone(null, vProfile, vMessage, pPhone);
 
   IF uMessageId IS NOT NULL THEN
     uTicket := NewRecoveryTicket(current_userid(), vCode, encode(digest(pPhone, 'sha1'), 'hex'), Now(), Now() + RegGetPositiveInterval('CONFIG\CurrentProject\Ticket', 'PhoneLifetime', interval '5 minutes'));

@@ -139,7 +139,7 @@ Standard 9 + `EventJobExecute`, `EventJobComplete`, `EventJobDone` (reschedule),
 
 **Email/MIME:** `GetEncodedTextRFC1342`, `EncodingSubject`, `CreateMailBody`.
 
-**Send functions:** `SendMessage`, `SendMail`, `SendM2M`, `SendFCM`, `SendSMS` (MTS API), `SendPush` (Firebase), `SendPushData`.
+**Send functions:** `SendMessage`, `SendMail`, `SendM2M`, `SendFCM`, `SendSMS`, `SendSMSToPhone`, `MtsSendSMS` (MTS API), `SendPush` (Firebase), `SendPushData`.
 
 **Recovery/Registration:** `RecoveryPasswordByEmail`, `RecoveryPasswordByPhone` (verified phone only, `IsPhoneVerified`), `RegistrationCodeByPhone`, `RegistrationCodeByEmail`, `IsPhoneVerified`.
 
