@@ -17,11 +17,16 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = kernel, pg_temp;
 
-DROP TRIGGER IF EXISTS t_file_mark_sealed ON db.file;
-CREATE TRIGGER t_file_mark_sealed
-  AFTER INSERT OR UPDATE OF sealed ON db.file
-  FOR EACH ROW WHEN (NEW.sealed)
-  EXECUTE FUNCTION db.ft_file_mark_sealed();
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid = 'db.file'::regclass AND tgname = 't_file_mark_sealed') THEN
+    CREATE TRIGGER t_file_mark_sealed
+      AFTER INSERT OR UPDATE OF sealed ON db.file
+      FOR EACH ROW WHEN (NEW.sealed)
+      EXECUTE FUNCTION db.ft_file_mark_sealed();
+  END IF;
+END;
+$$;
 
 CREATE OR REPLACE FUNCTION db.ft_file_guard_seal() RETURNS trigger
 AS $$
@@ -44,13 +49,23 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = kernel, pg_temp;
 
-DROP TRIGGER IF EXISTS t_file_guard_seal ON db.file;
-CREATE TRIGGER t_file_guard_seal
-  BEFORE UPDATE OR DELETE ON db.file
-  FOR EACH ROW WHEN (OLD.sealed)
-  EXECUTE FUNCTION db.ft_file_guard_seal();
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid = 'db.file'::regclass AND tgname = 't_file_guard_seal') THEN
+    CREATE TRIGGER t_file_guard_seal
+      BEFORE UPDATE OR DELETE ON db.file
+      FOR EACH ROW WHEN (OLD.sealed)
+      EXECUTE FUNCTION db.ft_file_guard_seal();
+  END IF;
+END;
+$$;
 
-DROP TRIGGER IF EXISTS t_file_guard_truncate ON db.file;
-CREATE TRIGGER t_file_guard_truncate
-  BEFORE TRUNCATE ON db.file
-  FOR EACH STATEMENT EXECUTE FUNCTION db.ft_file_guard_seal();
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid = 'db.file'::regclass AND tgname = 't_file_guard_truncate') THEN
+    CREATE TRIGGER t_file_guard_truncate
+      BEFORE TRUNCATE ON db.file
+      FOR EACH STATEMENT EXECUTE FUNCTION db.ft_file_guard_seal();
+  END IF;
+END;
+$$;

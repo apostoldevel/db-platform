@@ -14,10 +14,15 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-DROP TRIGGER IF EXISTS classify_value ON registry.value;
-CREATE TRIGGER classify_value
-  BEFORE INSERT OR UPDATE OF vname, sensitive ON registry.value
-  FOR EACH ROW EXECUTE FUNCTION registry.classify_value();
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid = 'registry.value'::regclass AND tgname = 'classify_value') THEN
+    CREATE TRIGGER classify_value
+      BEFORE INSERT OR UPDATE OF vname, sensitive ON registry.value
+      FOR EACH ROW EXECUTE FUNCTION registry.classify_value();
+  END IF;
+END;
+$$;
 
 UPDATE registry.value SET sensitive = true
  WHERE NOT sensitive AND registry.sensitive_name(vname);
