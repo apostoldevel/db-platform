@@ -198,9 +198,14 @@ $$ LANGUAGE plpgsql
 --------------------------------------------------------------------------------
 /**
  * @brief Reassign a document (and children) to a different visibility area.
+ *
+ * For a platform administrator only. Entity events call ChangeDocumentArea
+ * itself.
+ *
  * @param {uuid} pId - Document identifier
  * @param {uuid} pArea - Target area identifier
  * @return {SETOF api.document}
+ * @throws AccessDenied - When the caller is not a platform administrator
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.change_document_area (
@@ -209,6 +214,10 @@ CREATE OR REPLACE FUNCTION api.change_document_area (
 ) RETURNS       SETOF api.document
 AS $$
 BEGIN
+  IF session_user <> 'kernel' AND NOT IsAdmin() THEN
+    PERFORM AccessDenied();
+  END IF;
+
   PERFORM ChangeDocumentArea(pId, pArea);
 END;
 $$ LANGUAGE plpgsql

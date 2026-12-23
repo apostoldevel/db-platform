@@ -54,6 +54,8 @@ CRUD: `CreateDocument`, `EditDocument`. Text: `NewDocumentText`, `EditDocumentTe
 
 `api.add_document` / `api.update_document` (and `api.set_document` through them) refuse every connection but `kernel`'s (since 1.2.36; see `../INDEX.md`, REST Routes).
 
+`api.change_document_area` is for a platform administrator only; entity events call the kernel function `ChangeDocumentArea` itself.
+
 ### REST Routes — 6
 
 `/document/type`, `/document/method`, `/document/count`, `/document/get`, `/document/list`, `/document/change/area`.
