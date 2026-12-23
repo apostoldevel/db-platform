@@ -368,6 +368,80 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- IsServiceCaller -------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Tell whether the caller is a service of the configuration, which
+ *        runs methods by the right on the method alone.
+ *
+ * The platform knows no such service and answers false. A configuration with
+ * service roles or accounts of its own redefines this function, and nothing
+ * else, to name them; CheckMethodObjectAccess does not ask it on a request of
+ * /api/v2.
+ *
+ * @param {uuid} pUserId - User identifier (defaults to current)
+ * @return {boolean} - TRUE if the caller is a service of the configuration
+ * @see CheckMethodObjectAccess
+ * @since 1.2.70
+ */
+CREATE OR REPLACE FUNCTION IsServiceCaller (
+  pUserId    uuid DEFAULT current_userid()
+) RETURNS    boolean
+AS $$
+BEGIN
+  RETURN false;
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- CheckMethodObjectAccess -----------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Check whether a user has the object right that running a method asks for:
+ *        select for the action 'open', update for every other action.
+ *
+ * ExecuteMethod asks it after the right on the method itself
+ * (CheckObjectMethodAccess). An administrator and the bot apibot are not
+ * asked, nor the connections of kernel and postgres, which the triggers of
+ * db.object do not ask either, nor, outside a request of /api/v2, the services
+ * a configuration names (IsServiceCaller): a request of /api/v2 is a person's,
+ * whatever service the pool logs in as.
+ *
+ * @param {uuid} pObject - Object identifier
+ * @param {uuid} pMethod - Method identifier
+ * @param {uuid} pUserId - User identifier (defaults to current)
+ * @return {boolean} - TRUE if the user has the object right the method asks for
+ * @see ExecuteMethod, CheckObjectAccess, CheckObjectMethodAccess, IsServiceCaller
+ * @since 1.2.70
+ */
+CREATE OR REPLACE FUNCTION CheckMethodObjectAccess (
+  pObject    uuid,
+  pMethod    uuid,
+  pUserId    uuid DEFAULT current_userid()
+) RETURNS    boolean
+AS $$
+DECLARE
+  vAction    text;
+BEGIN
+  IF session_user IN ('kernel', 'postgres') OR IsAdminOrBot(pUserId) THEN
+    RETURN true;
+  END IF;
+
+  IF NOT IsGatewayRequest() AND IsServiceCaller(pUserId) THEN
+    RETURN true;
+  END IF;
+
+  SELECT a.code INTO vAction FROM db.method m INNER JOIN db.action a ON a.id = m.action WHERE m.id = pMethod;
+
+  RETURN CheckObjectAccess(pObject, CASE WHEN vAction = 'open' THEN B'100' ELSE B'010' END, pUserId);
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- AccessObjectUser ------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**

@@ -123,6 +123,8 @@ table.sql → security.sql → view.sql → routine.sql → api.sql → rest.sql
 |----------|---------|---------|
 | `GetObjectMethodAccessMask(pObject, pMethod, pUserId)` | `bit` | Method mask from oma |
 | `CheckObjectMethodAccess(pObject, pMethod, pMask, pUserId)` | `boolean` | Auto-populates oma from amu on first check |
+| `CheckMethodObjectAccess(pObject, pMethod, pUserId)` | `boolean` | The right on the object that running a method asks for: select for `open`, update for every other action. Not asked of an administrator, the bot `apibot` and the connections of `kernel` and `postgres`, nor, outside a request of `/api/v2`, of a service of the configuration (`IsServiceCaller`). Since 1.2.70 |
+| `IsServiceCaller(pUserId)` | `boolean` | Whether the caller is a service of the configuration, which runs methods by the right on the method alone: false here, a configuration redefines it to name its service roles and accounts. Since 1.2.70 |
 
 ## Functions (kernel schema) — ~130
 
@@ -143,7 +145,7 @@ table.sql → security.sql → view.sql → routine.sql → api.sql → rest.sql
 | Function | Returns | Purpose |
 |----------|---------|---------|
 | `ExecuteAction(pClass, pAction)` | `void` | Recursive event handler chain |
-| `ExecuteMethod(pObject, pMethod, pParams)` | `jsonb` | Full method dispatch with method_stack. Asks for the right on the method (`CheckObjectMethodAccess`) on every road but `apibot` outside an `/api/v2` request (`IsGatewayRequest`, 1.2.34) |
+| `ExecuteMethod(pObject, pMethod, pParams)` | `jsonb` | Full method dispatch with method_stack. Asks for the right on the method (`CheckObjectMethodAccess`) and on the object (`CheckMethodObjectAccess`, 1.2.70; refused with `AccessDenied`) on every road but `apibot` outside an `/api/v2` request (`IsGatewayRequest`, 1.2.34) |
 | `ExecuteMethodForAllChild(pObject, pClass, pMethod, pAction, pParams)` | `jsonb` | Execute on all children |
 | `ExecuteObjectAction(pObject, pAction, pParams)` | `jsonb` | Find method for action, execute |
 

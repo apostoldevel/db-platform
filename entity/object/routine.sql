@@ -766,7 +766,8 @@ $$ LANGUAGE plpgsql
  * @param {uuid} pMethod - Method identifier
  * @param {jsonb} pParams - Optional parameters passed to event handlers
  * @return {jsonb} - Method execution result from the stack
- * @throws ExecuteMethodError - When the user lacks execute permission
+ * @throws ExecuteMethodError - When the user lacks execute permission on the method
+ * @throws AccessDenied - When the user lacks the right on the object the method asks for: select for 'open', update for the rest (1.2.70)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION ExecuteMethod (
@@ -795,10 +796,18 @@ BEGIN
   -- method. A request of /api/v2 is a person's whatever role the pool logs in
   -- as (IsGatewayRequest, gateway module): there the right is asked as on any
   -- other road.
+  -- Two rights are asked: on the method, and on the object it runs on
+  -- (CheckMethodObjectAccess). The second refuses with the same error as the
+  -- triggers of db.object: a caller that tells a missing right on the method
+  -- (ERR-400-003) from the rest keeps telling them apart.
   IF (CASE WHEN session_user <> 'apibot' THEN true ELSE IsGatewayRequest() END) THEN
     IF NOT CheckObjectMethodAccess(pObject, pMethod, B'100') THEN
       SELECT label INTO sLabel FROM db.method_text WHERE method = pMethod AND locale = current_locale();
       PERFORM ExecuteMethodError(sLabel);
+    END IF;
+
+    IF NOT CheckMethodObjectAccess(pObject, pMethod) THEN
+      PERFORM AccessDenied();
     END IF;
   END IF;
 
