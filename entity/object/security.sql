@@ -368,6 +368,84 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- CheckMethodOfObject ---------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Check whether a method is one the object can run now: a method of its
+ *        class, for the state the object is in.
+ *
+ * The class is the object's own or one above it, walked as GetMethod walks the
+ * tree. A method with a state is run in that state alone. A method without a
+ * state is run on an object that has none yet; once the object has a state,
+ * only when the method moves nothing: it has no transition and its action is
+ * not one of the life cycle (create, enable, disable, delete, restore, drop).
+ * Those are then run by the methods of the current state.
+ *
+ * It is a rule of the workflow, not a right: ExecuteMethod asks it of an
+ * administrator too, and apart from CheckObjectMethodAccess, which a
+ * configuration may redefine. A method resolved by GetMethod(class, action,
+ * state) or GetObjectMethod meets it by construction.
+ *
+ * @param {uuid} pObject - Object identifier
+ * @param {uuid} pMethod - Method identifier
+ * @return {boolean} - TRUE if the object can run the method in its current state
+ * @see ExecuteMethod, GetMethod, GetObjectMethod
+ * @since 1.2.71
+ */
+CREATE OR REPLACE FUNCTION CheckMethodOfObject (
+  pObject    uuid,
+  pMethod    uuid
+) RETURNS    boolean
+AS $$
+DECLARE
+  uClass     uuid;
+  uState     uuid;
+  uMClass    uuid;
+  uMState    uuid;
+  vAction    text;
+BEGIN
+  SELECT class, state INTO uClass, uState FROM db.object WHERE id = pObject;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  SELECT m.class, m.state, a.code INTO uMClass, uMState, vAction
+    FROM db.method m INNER JOIN db.action a ON a.id = m.action
+   WHERE m.id = pMethod;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  IF uMState IS NOT NULL THEN
+    IF uMState IS DISTINCT FROM uState THEN
+      RETURN false;
+    END IF;
+  ELSIF uState IS NOT NULL THEN
+    IF vAction IN ('create', 'enable', 'disable', 'delete', 'restore', 'drop')
+       OR EXISTS (SELECT FROM db.transition WHERE method = pMethod) THEN
+      RETURN false;
+    END IF;
+  END IF;
+
+  IF uMClass = uClass THEN
+    RETURN true;
+  END IF;
+
+  RETURN EXISTS (
+    WITH RECURSIVE _class_tree(id, parent) AS (
+      SELECT id, parent FROM db.class_tree WHERE id = uClass
+       UNION
+      SELECT c.id, c.parent FROM db.class_tree c INNER JOIN _class_tree ct ON ct.parent = c.id AND NOT c.abstract
+    ) SELECT FROM _class_tree WHERE id = uMClass
+  );
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- IsServiceCaller -------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**

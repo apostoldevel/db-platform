@@ -529,7 +529,7 @@ B'10100'  -- access + select (view only)
 | File | Contents |
 |------|----------|
 | `entity/object/table.sql` | DDL: `db.aom`, `db.aou`, `db.oma`; triggers `ft_object_after_insert`, `ft_aou_before` |
-| `entity/object/security.sql` | `aou()`, `CheckObjectAccess()`, `GetObjectMask()`, `GetObjectAccessMask()`, `DecodeObjectAccess()`, `chmodo()`, `AccessObjectUser()`, `CheckObjectMethodAccess()`, `CheckMethodObjectAccess()`, `IsServiceCaller()` |
+| `entity/object/security.sql` | `aou()`, `CheckObjectAccess()`, `GetObjectMask()`, `GetObjectAccessMask()`, `DecodeObjectAccess()`, `chmodo()`, `AccessObjectUser()`, `CheckObjectMethodAccess()`, `CheckMethodOfObject()`, `CheckMethodObjectAccess()`, `IsServiceCaller()` |
 | `entity/object/view.sql` | `AccessObject`, `AccessObjectId`, `ObjectMembers`, `AOU` view |
 | `workflow/table.sql` | DDL: `db.acu`, `db.amu`; triggers `ft_acu_before`, `ft_amu_before`, `ft_method_after_insert` |
 | `admin/table.sql` | DDL: `db.member_group`, `db.user` |
