@@ -178,6 +178,8 @@ table.sql → security.sql → view.sql → routine.sql → api.sql → rest.sql
 
 `NewObjectCoordinates`, `DeleteObjectCoordinates`, `GetObjectCoordinates`, `GetObjectCoordinatesJson`, `GetObjectCoordinatesJsonb`, `ObjectCoordinates(pDateFrom)`.
 
+The functions behind `/object/geolocation*` ask for the right to read the object and, for a document, its area: `api.get_object_coordinates_json` and `api.get_object_coordinates_jsonb` refuse a document of another area, `api.get_object_coordinates`, `api.list_object_coordinates` and `api.count_object_coordinates` leave it out.
+
 ## Full-Text Search (search.sql)
 
 | Function | Returns | Purpose |

@@ -1762,7 +1762,7 @@ $$ LANGUAGE plpgsql
  * @brief Fetch all coordinates for an object as JSON (with access check).
  * @param {uuid} pId - Object identifier
  * @return {json} - JSON array of coordinate records
- * @throws AccessDenied - When the user lacks select access
+ * @throws AccessDenied - When the user lacks select access, or the object is a document outside the session's area
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.get_object_coordinates_json (
@@ -1770,7 +1770,7 @@ CREATE OR REPLACE FUNCTION api.get_object_coordinates_json (
 ) RETURNS    json
 AS $$
 BEGIN
-  IF NOT CheckObjectAccess(pId, B'100') THEN
+  IF NOT (CheckObjectAccess(pId, B'100') AND CheckObjectArea(pId)) THEN
     PERFORM AccessDenied();
   END IF;
 
@@ -1787,7 +1787,7 @@ $$ LANGUAGE plpgsql
  * @brief Fetch all coordinates for an object as JSONB (with access check).
  * @param {uuid} pId - Object identifier
  * @return {jsonb} - JSONB array of coordinate records
- * @throws AccessDenied - When the user lacks select access
+ * @throws AccessDenied - When the user lacks select access, or the object is a document outside the session's area
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.get_object_coordinates_jsonb (
@@ -1795,7 +1795,7 @@ CREATE OR REPLACE FUNCTION api.get_object_coordinates_jsonb (
 ) RETURNS    jsonb
 AS $$
 BEGIN
-  IF NOT CheckObjectAccess(pId, B'100') THEN
+  IF NOT (CheckObjectAccess(pId, B'100') AND CheckObjectArea(pId)) THEN
     PERFORM AccessDenied();
   END IF;
 
