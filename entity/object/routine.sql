@@ -1694,16 +1694,14 @@ $$ LANGUAGE plpgsql
  *
  * Attaching a file to an object takes only the right to read it, so the right
  * to write the object alone does not reach the file. It does when the file is
- * attached to the object and is the object's own: it has the owner of the object (NewObjectFile creates it
- * so), or it lies in the object's folder, /<class>/<object>/, whose files keep
- * their owner when the object changes its own. Any other file takes the write
- * bit of the file itself. Writing a file in an object folder also requires
+ * attached to the object and is the object's own (IsObjectOwnFile). Any other
+ * file takes the write bit of the file itself. Writing a file in an object folder also requires
  * permission to write that folder. The caller has checked the right to the object.
  *
  * @param {uuid} pObject - Object identifier
  * @param {uuid} pFile - File identifier
  * @return {boolean} - TRUE if the file may be changed or deleted
- * @see CheckFileAccess, CheckObjectFolder, CheckFilePublish
+ * @see IsObjectOwnFile, CheckFileAccess, CheckObjectFolder, CheckFilePublish
  * @since 1.2.61
  */
 CREATE OR REPLACE FUNCTION CheckObjectFileWrite (
@@ -1713,8 +1711,6 @@ CREATE OR REPLACE FUNCTION CheckObjectFileWrite (
 AS $$
 DECLARE
   r         record;
-  uFolder   uuid;
-  bOwn      boolean;
 BEGIN
   IF EXISTS (SELECT FROM db.file WHERE id = pFile
               AND CheckObjectFolder(concat(CollectFilePath(parent), '/', name), pObject) IS FALSE) THEN
@@ -1725,28 +1721,13 @@ BEGIN
     RETURN true;
   END IF;
 
-  SELECT f.root, f.parent, f.name, f.owner INTO r
-    FROM db.file f INNER JOIN db.object_file o ON o.file = f.id AND o.object = pObject
-   WHERE f.id = pFile;
-  IF NOT FOUND THEN
+  IF NOT IsObjectOwnFile(pObject, pFile) THEN
     RETURN false;
   END IF;
 
-  bOwn := coalesce(r.owner = GetObjectOwner(pObject), false);
+  SELECT root, parent, name INTO r FROM db.file WHERE id = pFile;
 
-  IF NOT bOwn THEN
-    uFolder := FindFile(concat('/', GetClassCode(GetObjectClass(pObject)), '/', pObject));
-
-    bOwn := uFolder IS NOT NULL AND EXISTS (
-      WITH RECURSIVE tree(id, parent) AS (
-        SELECT id, parent FROM db.file WHERE id = r.parent
-         UNION
-        SELECT f.id, f.parent FROM db.file f INNER JOIN tree t ON f.id = t.parent
-      )
-      SELECT FROM tree WHERE id = uFolder);
-  END IF;
-
-  RETURN bOwn AND CheckFilePublish(r.root, r.parent, r.name);
+  RETURN CheckFilePublish(r.root, r.parent, r.name);
 END;
 $$ LANGUAGE plpgsql STABLE
    SECURITY DEFINER

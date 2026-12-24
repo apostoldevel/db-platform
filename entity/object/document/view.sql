@@ -83,6 +83,13 @@ GRANT SELECT ON AccessObject TO administrator;
 -- and they are not an owner's area in `_owner`; the descent from a non-lobby
 -- seed still passes through them, as IsFileGroupMember's walk up does.
 --
+-- An object's own file goes by the object (GetFileMask): `_own` holds such
+-- attachments, `_attached` those of them whose area the session is in — the
+-- area of the document, or an area of the file's owner when the object is no
+-- document — and `_granted` those of them on whose object the session holds
+-- the select bit in db.aou. Ownership is settled in one pass, `_own`, and the
+-- rights are read once per object, not once per file.
+--
 -- It lives here, not in file/view.sql, because the group clause reads
 -- db.object_file and db.document — tables of the entity module, which
 -- create.psql loads after file (the trap GetFileMask documents: a view is
@@ -112,13 +119,30 @@ AS
                             INNER JOIN _area   t ON t.id = m.area
      WHERE a.type NOT IN (GetAreaType('root'), GetAreaType('system'), GetAreaType('guest'))
        AND a.id NOT IN (SELECT id FROM _lobby)
+  ), _own AS MATERIALIZED (
+    -- an object's own files (IsObjectOwnFile, asked only when the owners differ) the session's areas may reach
+    SELECT x.file, x.object, f.owner, d.area
+      FROM db.object_file x INNER JOIN db.object   o ON o.id = x.object
+                            INNER JOIN db.file     f ON f.id = x.file
+                             LEFT JOIN db.document d ON d.id = x.object
+     WHERE CASE
+           WHEN f.owner IN (SELECT member FROM _owner) OR d.area IN (SELECT id FROM _area)
+           THEN CASE WHEN f.owner = o.owner THEN true ELSE IsObjectOwnFile(x.object, x.file) END
+           ELSE false
+           END
   ), _attached AS (
-    -- files attached to a document of their own owner inside the session's area tree
+    SELECT file, object
+      FROM _own
+     WHERE CASE
+           WHEN area IS NULL THEN owner IN (SELECT member FROM _owner)
+           ELSE area IN (SELECT id FROM _area)
+           END
+  ), _granted AS (
     SELECT x.file
-      FROM db.object_file x INNER JOIN db.document d ON d.id = x.object
-                            INNER JOIN _area       t ON t.id = d.area
-                            INNER JOIN db.object   o ON o.id = x.object
-                            INNER JOIN db.file     f ON f.id = x.file AND f.owner = o.owner
+      FROM _attached x INNER JOIN db.aou  a ON a.object = x.object
+                       INNER JOIN _member u ON u.userid = a.userid
+     GROUP BY x.file, x.object
+    HAVING (bit_or(a.allow) & ~bit_or(a.deny)) & B'100' = B'100'
   )
   -- Uncorrelated scalar subqueries on purpose: each becomes an InitPlan the
   -- executor evaluates once, where the bare call would run per row. The
@@ -127,15 +151,16 @@ AS
   -- group); then the
   -- public root and the mask segment.
   SELECT f.id AS object
-    FROM db.file f
+    FROM db.file f LEFT JOIN (SELECT DISTINCT file FROM _own) w ON w.file = f.id
    WHERE (SELECT session_user = 'kernel')
       OR (SELECT userid IS NOT NULL FROM _me)
          AND ( (SELECT IsAdminOrBot(userid) FROM _me)
             OR f.root IN (SELECT id FROM db.file WHERE parent IS NULL AND name = 'public')
             OR CASE
                WHEN f.owner = (SELECT userid FROM _me)       THEN SubString(f.mask FROM 1 FOR 1)
-               WHEN f.owner IN (SELECT member FROM _owner)   THEN SubString(f.mask FROM 4 FOR 1)
-               WHEN f.id    IN (SELECT file FROM _attached)  THEN SubString(f.mask FROM 4 FOR 1)
+               WHEN f.id    IN (SELECT file FROM _granted)   THEN SubString(f.mask FROM 4 FOR 1)
+               WHEN f.owner IN (SELECT member FROM _owner)
+                AND w.file IS NULL                         THEN SubString(f.mask FROM 4 FOR 1)
                ELSE SubString(f.mask FROM 7 FOR 1)
                END = B'1' );
 

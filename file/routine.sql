@@ -672,20 +672,127 @@ $$ LANGUAGE sql STABLE
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- IsFileOwnerMember -----------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Whether the user is a member of an area the owner of a file belongs to, or of one above it.
+ *
+ * root, system, guest and the declared lobby areas do not count as areas of
+ * the owner (see GetFileMask).
+ *
+ * @param {uuid} pOwner - Owner of the file
+ * @param {uuid} pUserId - User identifier
+ * @param {uuid[]} pLobby - Areas whose membership does not count (GetFileLobbyArea)
+ * @return {boolean} - TRUE if the user is in the group the owner's areas make
+ * @see GetFileMask, IsFileGroupMember
+ * @since 1.2.72
+ */
+CREATE OR REPLACE FUNCTION IsFileOwnerMember (
+  pOwner     uuid,
+  pUserId    uuid,
+  pLobby     uuid[]
+) RETURNS    boolean
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+      FROM db.member_area m INNER JOIN db.area a ON a.id = m.area
+     WHERE m.member = pOwner
+       AND a.type NOT IN (GetAreaType('root'), GetAreaType('system'), GetAreaType('guest'))
+       AND a.id <> ALL (coalesce(pLobby, '{}'))
+       AND IsFileGroupMember(m.area, pUserId, pLobby)
+  );
+$$ LANGUAGE sql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- IsObjectOwnFile -------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Whether a file attached to an object is the object's own.
+ *
+ * It is when it has the owner of the object (NewObjectFile creates it so), or
+ * lies in the object's folder, /<class>/<object>/, whose files keep their
+ * owner when the object changes its own. A file of somebody else, attached by
+ * whoever could read it, is not.
+ *
+ * It is kept here, before GetFileMask, so that an update never leaves the mask
+ * without it; the body reads tables of the entity module at run time only.
+ *
+ * @param {uuid} pObject - Object identifier
+ * @param {uuid} pFile - File identifier
+ * @return {boolean} - TRUE if the file is attached to the object and is its own
+ * @see CheckObjectFileWrite, GetFileMask, FileAccess
+ * @since 1.2.72
+ */
+CREATE OR REPLACE FUNCTION IsObjectOwnFile (
+  pObject   uuid,
+  pFile     uuid
+) RETURNS   boolean
+AS $$
+DECLARE
+  r         record;
+  uFolder   uuid;
+BEGIN
+  SELECT f.parent, f.owner INTO r
+    FROM db.file f INNER JOIN db.object_file o ON o.file = f.id AND o.object = pObject
+   WHERE f.id = pFile;
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  IF r.owner = GetObjectOwner(pObject) THEN
+    RETURN true;
+  END IF;
+
+  uFolder := FindFile(concat('/', GetClassCode(GetObjectClass(pObject)), '/', pObject));
+
+  RETURN uFolder IS NOT NULL AND EXISTS (
+    WITH RECURSIVE tree(id, parent) AS (
+      SELECT id, parent FROM db.file WHERE id = r.parent
+       UNION
+      SELECT f.id, f.parent FROM db.file f INNER JOIN tree t ON f.id = t.parent
+    )
+    SELECT FROM tree WHERE id = uFolder);
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- GetFileMask -----------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
  * @brief Fetch the 3-bit segment of a file's POSIX-style mask that applies to a user.
  *
  * The mirror of GetObjectMask for db.file: {owner:rwx}{group:rwx}{other:rwx}.
- * The owner takes the first segment. The "group" of a file is the subtree of
- * the area tree under the owner: the user takes the second segment when the
- * user is a member of an area the owner belongs to, or of one above it
- * (IsMemberArea walks up from the owner's area), or when the user sees the
- * area of a document the file is attached to (db.object_file →
- * db.document.area) and that document's owner is the file's owner — the
- * relation the platform itself creates in NewObjectFile. Everyone else takes
- * the third segment.
+ * The owner takes the first segment. Who the "group" is depends on whether the
+ * file is an object's own (db.object_file, IsObjectOwnFile).
+ *
+ * A file that is no object's own, attached to nothing or by somebody else to
+ * an object of theirs: such an attachment neither opens the file nor takes it
+ * from anyone, as reading a file is enough to attach it. The group is the
+ * subtree of the area tree under the owner. The user takes the second segment
+ * when the user is a member of an area the owner belongs to, or of one above
+ * it (IsFileOwnerMember).
+ *
+ * An object's own file: the group is whoever may read the object. The user
+ * takes the second segment when, for at least one object whose own it is,
+ *   - the user, or a group of theirs, holds the select bit on the object in
+ *     db.aou;
+ *   - the object is a document and the user is a member of its area or of one
+ *     above it (IsFileGroupMember). An object that is not a document has no
+ *     area, and the areas of the file's owner are asked instead.
+ * The segment is then cut to the rights on those objects, bit by bit: a user
+ * who may read the object and not update it reads the file and does not write
+ * it. The areas of the owner by themselves open nothing here: the owner may
+ * belong to several tenants, the object belongs to one.
+ *
+ * Everyone else takes the third segment.
+ *
+ * db.aou is read directly, not through CheckObjectAccess: a configuration may
+ * redefine that function, with a different answer for the roles that read
+ * files, and FileAccess must give the same verdict for a set of files.
  *
  * Area membership is the platform's own notion of a tenant: users of one
  * tenant sit under one area, and tenants never share a branch below the
@@ -695,10 +802,8 @@ $$ LANGUAGE sql STABLE
  * guest before it assigns a tenant; neither makes two tenants one group.
  * The walk goes one way for the same reason: "the owner is above the user"
  * would make a file re-owned to the platform administrator (DeleteUser does
- * that) readable by every tenant, and an attachment made by a stranger
- * (api.set_object_file with a foreign pFile) is not the owner's document. So
- * a valid session of another tenant lands on the "other" segment, which
- * NewFile leaves empty.
+ * that) readable by every tenant. So a valid session of another tenant lands
+ * on the "other" segment, which NewFile leaves empty.
  *
  * A project may have a shared area of its own — a brand area every end user
  * is a direct member of, above every tenant's area. It declares it in
@@ -711,7 +816,7 @@ $$ LANGUAGE sql STABLE
  * @param {uuid} pId - File identifier
  * @param {uuid} pUserId - User identifier (defaults to current)
  * @return {bit} - 3-bit mask segment, NULL when the file does not exist
- * @see GetObjectMask, IsMemberArea, GetFileLobbyArea, IsFileGroupMember
+ * @see GetObjectMask, GetFileLobbyArea, IsFileGroupMember, IsFileOwnerMember, IsObjectOwnFile, FileAccess
  * @since 1.2.22
  */
 CREATE OR REPLACE FUNCTION GetFileMask (
@@ -720,8 +825,19 @@ CREATE OR REPLACE FUNCTION GetFileMask (
 ) RETURNS    bit
 AS $$
 DECLARE
+  r          record;
   uLobby     uuid[];
+  bRight     bit(3);
 BEGIN
+  SELECT owner, mask INTO r FROM db.file WHERE id = pId;
+  IF NOT FOUND THEN
+    RETURN null;
+  END IF;
+
+  IF pUserId = r.owner THEN
+    RETURN SubString(r.mask FROM 1 FOR 3);
+  END IF;
+
   uLobby := GetFileLobbyArea();
 
   -- plpgsql, not SQL, and not for style: a SQL function's body is checked when
@@ -729,28 +845,31 @@ BEGIN
   -- module, which create.psql loads AFTER this one. As a SQL function this
   -- installed on every existing base (the tables were there) and failed on
   -- every fresh one (1.2.22, found by the first --init after it).
-  RETURN (
-    SELECT CASE
-           WHEN pUserId = f.owner THEN SubString(f.mask FROM 1 FOR 3)
-           WHEN EXISTS (
-                  SELECT 1
-                    FROM db.member_area m INNER JOIN db.area a ON a.id = m.area
-                   WHERE m.member = f.owner
-                     AND a.type NOT IN (GetAreaType('root'), GetAreaType('system'), GetAreaType('guest'))
-                     AND a.id <> ALL (uLobby)
-                     AND IsFileGroupMember(m.area, pUserId, uLobby)
-                   UNION ALL
-                  SELECT 1
-                    FROM db.object_file t INNER JOIN db.object   o ON o.id = t.object AND o.owner = f.owner
-                                          INNER JOIN db.document d ON d.id = t.object
-                   WHERE t.file = f.id
-                     AND IsFileGroupMember(d.area, pUserId, uLobby)
-                ) THEN SubString(f.mask FROM 4 FOR 3)
-           ELSE SubString(f.mask FROM 7 FOR 3)
+  IF EXISTS (SELECT 1 FROM db.object_file t WHERE t.file = pId AND IsObjectOwnFile(t.object, t.file)) THEN
+    SELECT bit_or(o.allow) INTO bRight
+      FROM (
+        SELECT t.object, d.id AS document, d.area, bit_or(a.allow) & ~bit_or(a.deny) AS allow
+          FROM db.object_file t INNER JOIN db.aou      a ON a.object = t.object
+                                 LEFT JOIN db.document d ON d.id = t.object
+         WHERE t.file = pId
+           AND a.userid IN (SELECT pUserId UNION ALL SELECT userid FROM db.member_group WHERE member = pUserId)
+         GROUP BY t.object, d.id, d.area
+      ) o
+     WHERE o.allow & B'100' = B'100'
+       AND CASE
+           WHEN o.document IS NULL THEN IsFileOwnerMember(r.owner, pUserId, uLobby)
+           ELSE IsFileGroupMember(o.area, pUserId, uLobby)
            END
-      FROM db.file f
-     WHERE f.id = pId
-  );
+       AND IsObjectOwnFile(o.object, pId);
+  ELSIF IsFileOwnerMember(r.owner, pUserId, uLobby) THEN
+    bRight := B'111';
+  END IF;
+
+  IF bRight IS NOT NULL THEN
+    RETURN SubString(r.mask FROM 4 FOR 3) & bRight;
+  END IF;
+
+  RETURN SubString(r.mask FROM 7 FOR 3);
 END;
 $$ LANGUAGE plpgsql STABLE
    SECURITY DEFINER
