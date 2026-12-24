@@ -162,6 +162,8 @@ table.sql → security.sql → view.sql → routine.sql → api.sql → rest.sql
 
 `CreateObjectGroup`, `EditObjectGroup`, `GetObjectGroup`, `ObjectGroup`, `AddObjectToGroup`, `DeleteObjectFromGroup`.
 
+A group is personal: `api.update_object_group`, `api.add_object_to_group` and `api.delete_object_from_group` refuse (`AccessDenied`) a group the current user does not own, or one that does not exist; a removal with no group given (a code that names none) does nothing.
+
 ### Object Links / References
 
 `SetObjectLink`, `GetObjectLink`, `SetObjectReference`, `GetObjectReference`, `GetReferenceObject`.

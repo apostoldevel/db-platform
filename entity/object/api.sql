@@ -668,6 +668,7 @@ $$ LANGUAGE plpgsql
  * @param {text} pName - New name (NULL preserves existing)
  * @param {text} pDescription - New description (NULL preserves existing)
  * @return {void}
+ * @throws AccessDenied - When the current user does not own the group, or there is no such group (the kernel connection is not asked)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.update_object_group (
@@ -678,6 +679,10 @@ CREATE OR REPLACE FUNCTION api.update_object_group (
 ) RETURNS           void
 AS $$
 BEGIN
+  IF session_user <> 'kernel' AND NOT EXISTS (SELECT FROM db.object_group WHERE id = pId AND owner = current_userid()) THEN
+    PERFORM AccessDenied();
+  END IF;
+
   PERFORM EditObjectGroup(pId, pCode, pName, pDescription);
 END;
 $$ LANGUAGE plpgsql
@@ -788,11 +793,11 @@ $$ LANGUAGE plpgsql
 -- api.add_object_to_group -----------------------------------------------------
 --------------------------------------------------------------------------------
 /**
- * @brief Add an object to a group (requires select access).
+ * @brief Add an object to a group of the current user (requires select access to the object).
  * @param {uuid} pGroup - Group identifier
  * @param {uuid} pObject - Object identifier
  * @return {void}
- * @throws AccessDenied - When the user lacks select access to the object
+ * @throws AccessDenied - When the user lacks select access to the object, does not own the group, or there is no such group (the kernel connection is not asked about the group)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.add_object_to_group (
@@ -802,6 +807,10 @@ CREATE OR REPLACE FUNCTION api.add_object_to_group (
 AS $$
 BEGIN
   IF NOT CheckObjectAccess(pObject, B'100') THEN
+    PERFORM AccessDenied();
+  END IF;
+
+  IF session_user <> 'kernel' AND NOT EXISTS (SELECT FROM db.object_group WHERE id = pGroup AND owner = current_userid()) THEN
     PERFORM AccessDenied();
   END IF;
 
@@ -815,11 +824,11 @@ $$ LANGUAGE plpgsql
 -- api.delete_object_from_group ------------------------------------------------
 --------------------------------------------------------------------------------
 /**
- * @brief Remove an object from a group (requires select access).
- * @param {uuid} pGroup - Group identifier
+ * @brief Remove an object from a group of the current user (requires select access to the object).
+ * @param {uuid} pGroup - Group identifier (NULL = nothing to remove)
  * @param {uuid} pObject - Object identifier
  * @return {void}
- * @throws AccessDenied - When the user lacks select access to the object
+ * @throws AccessDenied - When the user lacks select access to the object, does not own the group, or there is no such group (the kernel connection is not asked about the group)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.delete_object_from_group (
@@ -829,6 +838,12 @@ CREATE OR REPLACE FUNCTION api.delete_object_from_group (
 AS $$
 BEGIN
   IF NOT CheckObjectAccess(pObject, B'100') THEN
+    PERFORM AccessDenied();
+  END IF;
+
+  -- A code that names no group arrives as NULL: the last member took the group
+  -- with it, and removing one more is no error.
+  IF pGroup IS NOT NULL AND session_user <> 'kernel' AND NOT EXISTS (SELECT FROM db.object_group WHERE id = pGroup AND owner = current_userid()) THEN
     PERFORM AccessDenied();
   END IF;
 
