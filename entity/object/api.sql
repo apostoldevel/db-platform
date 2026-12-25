@@ -1657,7 +1657,7 @@ $$ LANGUAGE SQL
  * @param {jsonb} pData - Additional JSON data (may include device info)
  * @param {timestamptz} pDateFrom - Effective date
  * @return {SETOF api.object_coordinates} - Updated coordinate record
- * @throws AccessDenied - When the user lacks update access
+ * @throws AccessDenied - When the user lacks update access, or the object is a document outside the area of the session
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.set_object_coordinates (
@@ -1677,7 +1677,8 @@ DECLARE
   device        jsonb;
   sSerial       text;
 BEGIN
-  IF NOT CheckObjectAccess(pId, B'010') THEN
+  -- The right alone does not tell one area from another: the reads of the coordinates ask for both.
+  IF NOT (CheckObjectAccess(pId, B'010') AND CheckObjectArea(pId)) THEN
     PERFORM AccessDenied();
   END IF;
 

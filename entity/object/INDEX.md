@@ -180,7 +180,7 @@ A group is personal: `api.update_object_group`, `api.add_object_to_group` and `a
 
 `NewObjectCoordinates`, `DeleteObjectCoordinates`, `GetObjectCoordinates`, `GetObjectCoordinatesJson`, `GetObjectCoordinatesJsonb`, `ObjectCoordinates(pDateFrom)`.
 
-The functions behind `/object/geolocation*` ask for the right to read the object and, for a document, its area: `api.get_object_coordinates_json` and `api.get_object_coordinates_jsonb` refuse a document of another area, `api.get_object_coordinates`, `api.list_object_coordinates` and `api.count_object_coordinates` leave it out.
+The functions behind `/object/geolocation*` ask for the right to read the object and, for a document, its area: `api.get_object_coordinates_json` and `api.get_object_coordinates_jsonb` refuse a document of another area, `api.get_object_coordinates`, `api.list_object_coordinates` and `api.count_object_coordinates` leave it out. `api.set_object_coordinates`, and the JSON functions over it, ask for the right to update the object and the same area, and refuse otherwise.
 
 ## Full-Text Search (search.sql)
 

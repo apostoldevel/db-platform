@@ -4,8 +4,10 @@
 -- Who reads the coordinates of an object: whoever may read the object and has
 -- it in the area of the session, the same as its data. Every road answers
 -- alike: the route /object/geolocation, the two functions that return JSON,
--- the function by code, the list and the count. The calls are made under the session
--- role daemon, the role of the API.
+-- the function by code, the list and the count. Who writes them: whoever may
+-- update the object and has it in the area of the session, by the routes
+-- /object/geolocation and /object/geolocation/set and by the three functions.
+-- The calls are made under the session role daemon, the role of the API.
 \set ON_ERROR_STOP on
 BEGIN;
 
@@ -28,11 +30,11 @@ SELECT 'below', CreateArea(gen_random_uuid(), id, GetAreaType('subsidiary'), Get
   FROM geo_test.place WHERE code = 'one';
 
 -- "reader" belongs to every area and holds the right to read, "no_right" the
--- same without the right.
+-- same without the right; "writer" may update as well.
 
 INSERT INTO geo_test.person (code, id)
 SELECT code, CreateUser('geo_test_' || code, gen_random_uuid()::text, 'Geo test ' || code, null, null, null, false, true)
-  FROM unnest(ARRAY['reader', 'no_right', 'admin']) code;
+  FROM unnest(ARRAY['reader', 'writer', 'no_right', 'admin']) code;
 
 SELECT AddMemberToGroup(id, GetGroup('administrator')) FROM geo_test.person WHERE code = 'admin';
 SELECT AddMemberToArea(p.id, a.id) FROM geo_test.person p CROSS JOIN geo_test.place a;
@@ -67,7 +69,7 @@ BEGIN
 
   DELETE FROM db.aou WHERE object = uId;
   INSERT INTO db.aou (object, userid, deny, allow)
-  SELECT uId, id, B'000', B'100' FROM geo_test.person WHERE code IN ('reader', 'admin');
+  SELECT uId, id, B'000', CASE code WHEN 'reader' THEN B'100' ELSE B'110' END FROM geo_test.person WHERE code IN ('reader', 'writer', 'admin');
 
   PERFORM NewObjectCoordinates(uId, 'default', 10.5, 20.5);
   PERFORM SetObjectData(uId, 'text', 'note', pThing);
@@ -117,6 +119,46 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
 
+-- One road of a write: "written", "unchanged" or the code of the refusal. The
+-- write itself is taken back.
+CREATE FUNCTION geo_test.write_road(pQuery text, pId uuid) RETURNS text
+AS $$
+DECLARE
+  bWritten  boolean;
+BEGIN
+  EXECUTE 'SELECT count(*) FROM ' || pQuery USING pId, '[{"code": "default", "latitude": 33.5, "longitude": 44.5}]'::jsonb;
+  SELECT EXISTS (SELECT FROM db.object_coordinates WHERE object = pId AND latitude = 33.5) INTO bWritten;
+  RAISE EXCEPTION '%', CASE WHEN bWritten THEN 'written' ELSE 'unchanged' END;
+EXCEPTION WHEN others THEN
+  RETURN coalesce(substring(SQLERRM FROM '^ERR-[0-9]+-[0-9]+'), SQLERRM);
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
+
+-- Both routes, one of them with an array, json, jsonb and the function by code:
+-- one answer when all of them agree.
+CREATE FUNCTION geo_test.writes(pPerson text, pPlace text, pThing text) RETURNS text
+AS $$
+DECLARE
+  uId    uuid := (SELECT id FROM geo_test.thing WHERE code = pThing);
+  uArea  uuid := (SELECT id FROM geo_test.place WHERE code = pPlace);
+BEGIN
+  PERFORM SetSessionArea(uArea, session) FROM geo_test.person WHERE code = pPerson;
+  PERFORM SessionIn(session, 'geo test', '127.0.0.1') FROM geo_test.person WHERE code = pPerson;
+
+  IF current_area() IS DISTINCT FROM uArea THEN
+    RETURN 'the session is in another area';
+  END IF;
+
+  RETURN (SELECT string_agg(DISTINCT geo_test.write_road(q, uId), ' ') FROM unnest(ARRAY[
+    'rest.object(''/object/geolocation'', jsonb_build_object(''id'', $1, ''coordinates'', $2))',
+    'rest.object(''/object/geolocation/set'', jsonb_build_object(''id'', $1, ''coordinates'', $2))',
+    'rest.object(''/object/geolocation/set'', jsonb_build_array(jsonb_build_object(''id'', $1, ''coordinates'', $2)))',
+    'api.set_object_coordinates_json($1, $2::json)',
+    'api.set_object_coordinates_jsonb($1, $2)',
+    'api.set_object_coordinates($1, ''default'', ($2->0->>''latitude'')::numeric, ($2->0->>''longitude'')::numeric)']) q);
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
+
 GRANT USAGE ON SCHEMA geo_test TO daemon;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA geo_test TO daemon;
 
@@ -148,6 +190,16 @@ SELECT is(roads('admin', 'one', 'doc'), 'shown shown shown shown shown shown sho
           'an administrator in the area: shown');
 SELECT is(roads('admin', 'two', 'doc'), 'ERR-400-001 ERR-400-001 ERR-400-001 ERR-400-001 empty empty empty ERR-400-001',
           'an administrator, the session in another area: not shown');
+
+SELECT is(writes('writer', 'one', 'doc'), 'written', 'the right to update and the area: written');
+SELECT is(writes('writer', 'one', 'deep'), 'written', 'written from the area above');
+SELECT is(writes('writer', 'two', 'doc'), 'ERR-400-001', 'the same user, the session in another area: not written');
+SELECT is(writes('writer', 'below', 'doc'), 'ERR-400-001', 'the session below the area of the document: not written');
+SELECT is(writes('writer', 'two', 'plain'), 'written', 'an object without an area is written by the right alone');
+SELECT is(writes('reader', 'one', 'doc'), 'ERR-400-001', 'the right to read does not write');
+SELECT is(writes('no_right', 'one', 'plain'), 'ERR-400-001', 'no right to an object without an area: not written');
+SELECT is(writes('admin', 'one', 'doc'), 'written', 'an administrator in the area: written');
+SELECT is(writes('admin', 'two', 'doc'), 'ERR-400-001', 'an administrator, the session in another area: not written');
 
 SELECT * FROM finish();
 ROLLBACK;
