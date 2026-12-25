@@ -369,7 +369,11 @@ $$ LANGUAGE SQL
 -- CheckObjectMethodAccess -----------------------------------------------------
 --------------------------------------------------------------------------------
 /**
- * @brief Check whether a user has method-level access on an object (with cache population).
+ * @brief Check whether a user has method-level access on an object. The cached
+ *        mask (db.oma) is used when there is one; without it the mask is counted
+ *        from db.amu and not stored: ExecuteMethod asks this before any lock of
+ *        the object, and a row written here would be the first of them.
+ *        api.get_object_methods fills the cache.
  * @param {uuid} pObject - Object identifier
  * @param {uuid} pMethod - Method identifier
  * @param {bit} pMask - Required method permission bits
@@ -385,19 +389,7 @@ CREATE OR REPLACE FUNCTION CheckObjectMethodAccess (
 ) RETURNS    boolean
 AS $$
 BEGIN
-  PERFORM FROM db.oma WHERE object = pObject AND method = pMethod AND userid = pUserId;
-
-  IF NOT FOUND THEN
-    WITH access AS (
-      SELECT method, bit_or(allow) & ~bit_or(deny) AS mask
-        FROM db.amu
-       WHERE method = pMethod
-         AND userid IN (SELECT pUserId UNION SELECT userid FROM db.member_group WHERE member = pUserId)
-       GROUP BY method
-    ) INSERT INTO db.oma SELECT pObject, pMethod, pUserId, mask FROM access ON CONFLICT (object, method, userid) DO NOTHING;
-  END IF;
-
-  RETURN coalesce(GetObjectMethodAccessMask(pObject, pMethod, pUserId) & pMask = pMask, false);
+  RETURN coalesce(coalesce(GetObjectMethodAccessMask(pObject, pMethod, pUserId), GetMethodAccessMask(pMethod, pUserId)) & pMask = pMask, false);
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER

@@ -128,7 +128,7 @@ CREATE TABLE db.oma (
 
 **Bits (3)**: `x` — execute (`B'100'`), `v` — visible (`B'010'`), `e` — enable (`B'001'`).
 
-**Purpose**: cached method permissions per object. Lazily populated from `db.amu` on first `CheckObjectMethodAccess()` call.
+**Purpose**: cached method permissions per object. Populated from `db.amu` by `api.get_object_methods()`. `CheckObjectMethodAccess()` reads it and, when there is no row, counts the mask from `db.amu` without storing it (1.2.72).
 
 ### db.amu — Method-User Access (method permission template)
 

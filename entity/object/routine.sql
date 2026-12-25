@@ -763,6 +763,38 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- DoBeforeMethod --------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief A hook of ExecuteMethod for a configuration to replace; empty here.
+ *        Runs once the rights are checked and before the row of
+ *        db.method_stack is written. That row holds a key share on the object,
+ *        so an object whose actions lock other rows first can take them here, in
+ *        the order the rest of its code takes them.
+ *
+ *        Called for every caller, apibot included. The context is still that of
+ *        the caller; the hook may set its own (InitContext): ExecuteMethod has
+ *        saved the caller's and sets the method's after it. The state is read
+ *        again after the hook, so it may wait for another action on the object.
+ *        Runs on every method of every object: decide by pMethod first.
+ * @param {uuid} pObject - Object identifier
+ * @param {uuid} pMethod - Method about to be executed
+ * @return {void}
+ * @see ExecuteMethod
+ * @since 1.2.72
+ */
+CREATE OR REPLACE FUNCTION DoBeforeMethod (
+  pObject       uuid,
+  pMethod       uuid
+) RETURNS       void
+AS $$
+BEGIN
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- PROCEDURE ExecuteMethod -----------------------------------------------------
 --------------------------------------------------------------------------------
 /**
@@ -822,6 +854,8 @@ BEGIN
   uSaveMethod := context_method();
   uSaveAction := context_action();
   jSaveParams := context_params();
+
+  PERFORM DoBeforeMethod(pObject, pMethod);
 
   PERFORM ClearMethodStack(pObject, pMethod);
 
