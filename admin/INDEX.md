@@ -151,7 +151,10 @@ User management, authentication, authorization, sessions, and access control. Th
 `EnterSystemContext` / `LeaveSystemContext` are a pair: server-side code that must
 act with more authority than its caller signs in as the system client, substitutes
 a user, and hands everything back. Restoring is the caller's job and belongs in an
-EXCEPTION block — `LeaveSystemContext` never raises, so it is safe in one. Roles
+EXCEPTION block — `LeaveSystemContext` never raises, so it is safe in one. When the
+previous session cannot be re-entered (it is gone, does not pass verification, or
+entering it raises), the connection is left with no session and one entry `E 5003`
+gives the reason (since 1.2.72 also when `SessionIn` refuses without raising). Roles
 allowed through without the substitute-user bit come from `pTrustedRoles`,
 defaulting to the platform's own `kernel`, `daemon`, `apibot`.
 

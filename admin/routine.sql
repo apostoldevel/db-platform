@@ -8219,6 +8219,9 @@ $$ LANGUAGE plpgsql
  *        suid — the original owner — so the session is always handed back to the
  *        client that opened it before being closed.
  *
+ *        When the previous session cannot be re-entered, the connection is left
+ *        with no session and an E 5003 entry gives the reason.
+ *
  * @param {jsonb} pContext - Handle returned by EnterSystemContext()
  * @return {void}
  * @see EnterSystemContext
@@ -8296,6 +8299,14 @@ BEGIN
   IF vRestore IS NOT NULL THEN
     BEGIN
       PERFORM SessionIn(vRestore);
+
+      -- SessionIn does not raise for a session that is no longer valid: it leaves
+      -- the connection as it was. So the session itself is compared.
+      IF current_session() IS DISTINCT FROM vRestore THEN
+        PERFORM SafeWriteToEventLog('E', 5003, 'session',
+          format('LeaveSystemContext: could not re-enter the session: %s',
+                 coalesce(GetErrorMessage(), 'no reason given')));
+      END IF;
     EXCEPTION WHEN others THEN
       -- SessionOut clears the connection's session either way, so failing to get
       -- back in leaves it with none at all — and the caller finds out from the
