@@ -204,6 +204,42 @@ $$ LANGUAGE plpgsql STABLE
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- CheckObjectTarget -----------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Refuses an object named as the target of a write -- a parent, the
+ *        other end of a link -- that the caller does not see.
+ *
+ * The right on the object being written says nothing about the one it is tied
+ * to. An object that does not exist is refused the same way, so the answer
+ * does not tell the two apart. The kernel connection is not asked.
+ *
+ * @param {uuid} pTarget - The object asked for; null and null_uuid() name none
+ * @param {uuid} pCurrent - The one already there: sent back unchanged, it passes
+ * @return {void}
+ * @throws AccessDenied - The target is not readable, is outside the area of the session or does not exist
+ * @see CheckObjectAccess, CheckObjectArea
+ * @since 1.2.72
+ */
+CREATE OR REPLACE FUNCTION CheckObjectTarget (
+  pTarget    uuid,
+  pCurrent   uuid DEFAULT null
+) RETURNS    void
+AS $$
+BEGIN
+  IF session_user = 'kernel' OR CheckNull(pTarget) IS NULL OR pTarget = pCurrent THEN
+    RETURN;
+  END IF;
+
+  IF NOT (CheckObjectAccess(pTarget, B'100') AND CheckObjectArea(pTarget)) THEN
+    PERFORM AccessDenied();
+  END IF;
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- ObjectReadBound -------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**

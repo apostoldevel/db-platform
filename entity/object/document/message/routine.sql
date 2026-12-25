@@ -1,4 +1,39 @@
 --------------------------------------------------------------------------------
+-- CheckMessageSender ----------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Refuses a caller who may not send messages.
+ *
+ * Passes a member of group 'message' on any session, and a member of group
+ * 'system' (the service and system clients) unless the session is one of a
+ * public application (web, android). The kernel connection is not asked.
+ *
+ * Asked by the sending functions (api.send_message and the others) and by the
+ * ones that write a message.
+ *
+ * Keys on the owner of the session (session_userid): ask before SubstituteUser.
+ *
+ * @return {void}
+ * @throws AccessDenied
+ * @see IsPublicClientSession
+ * @since 1.2.72
+ */
+CREATE OR REPLACE FUNCTION CheckMessageSender (
+) RETURNS       void
+AS $$
+BEGIN
+  IF session_user <> 'kernel' THEN
+    IF NOT IsUserRole(GetGroup('message'))
+       AND (NOT IsUserRole(GetGroup('system'), session_userid()) OR IsPublicClientSession()) THEN
+      PERFORM AccessDenied();
+    END IF;
+  END IF;
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- CreateMessage ---------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**

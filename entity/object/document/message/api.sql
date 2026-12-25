@@ -101,6 +101,7 @@ $$ LANGUAGE SQL
  * @param {text} pLabel - Display label
  * @param {text} pDescription - Description
  * @return {uuid} - Identifier of the created message
+ * @throws AccessDenied - When the caller may not send messages (CheckMessageSender)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.add_message (
@@ -117,6 +118,8 @@ CREATE OR REPLACE FUNCTION api.add_message (
 ) RETURNS       uuid
 AS $$
 BEGIN
+  PERFORM CheckMessageSender();
+
   RETURN CreateMessage(pParent, pType, pAgent, pCode, pProfile, pAddress, pSubject, pContent, pLabel, pDescription);
 END;
 $$ LANGUAGE plpgsql
@@ -141,6 +144,7 @@ $$ LANGUAGE plpgsql
  * @param {text} pDescription - New description (NULL keeps current)
  * @return {void}
  * @throws ObjectNotFound - When no message matches pId
+ * @throws AccessDenied - When the caller may not send messages (CheckMessageSender)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.update_message (
@@ -158,6 +162,8 @@ CREATE OR REPLACE FUNCTION api.update_message (
 ) RETURNS       void
 AS $$
 BEGIN
+  PERFORM CheckMessageSender();
+
   PERFORM FROM db.message WHERE id = pId;
   IF NOT FOUND THEN
     PERFORM ObjectNotFound('message', 'id', pId);
@@ -360,17 +366,8 @@ DECLARE
   uMessageId    uuid;
 BEGIN
   -- The REST route is open to any logged-in user (rest.message checks only
-  -- the session), so the guard is here: only the senders below may send
-  -- mail through the configured SMTP profile. Same idiom as api.send_push_to_role,
-  -- extended with the 'system' group for the server-side callers (the service and
-  -- system clients). Not for a session of a public application (web, android):
-  -- it sends only as a member of 'message'.
-  IF session_user <> 'kernel' THEN
-    IF NOT IsUserRole(GetGroup('message'))
-       AND (NOT IsUserRole(GetGroup('system'), session_userid()) OR IsPublicClientSession()) THEN
-      PERFORM AccessDenied();
-    END IF;
-  END IF;
+  -- the session), so the guard is here.
+  PERFORM CheckMessageSender();
 
   uMessageId := SendMessage(pParent, pAgent, pProfile, pAddress, pSubject, pContent, pLabel, pDescription);
   RETURN QUERY SELECT * FROM api.message WHERE id = uMessageId;
@@ -421,12 +418,7 @@ BEGIN
   -- 'system' group which this body's first branch serves — for the server-side
   -- callers only: a session of a public application is not let in by that group
   -- (see api.send_message).
-  IF session_user <> 'kernel' THEN
-    IF NOT IsUserRole(GetGroup('message'))
-       AND (NOT IsUserRole(GetGroup('system'), session_userid()) OR IsPublicClientSession()) THEN
-      PERFORM AccessDenied();
-    END IF;
-  END IF;
+  PERFORM CheckMessageSender();
 
   IF IsUserRole(GetGroup('system'), session_userid()) THEN
     SELECT secret INTO vOAuthSecret FROM oauth2.audience WHERE code = session_username();
@@ -498,12 +490,7 @@ DECLARE
 BEGIN
   -- Guard before the SubstituteUser branch below (see api.send_mail).
   -- A session of a public application is not let in by group 'system'.
-  IF session_user <> 'kernel' THEN
-    IF NOT IsUserRole(GetGroup('message'))
-       AND (NOT IsUserRole(GetGroup('system'), session_userid()) OR IsPublicClientSession()) THEN
-      PERFORM AccessDenied();
-    END IF;
-  END IF;
+  PERFORM CheckMessageSender();
 
   IF IsUserRole(GetGroup('system'), session_userid()) THEN
     SELECT secret INTO vOAuthSecret FROM oauth2.audience WHERE code = session_username();
@@ -569,12 +556,7 @@ DECLARE
 BEGIN
   -- Guard before the SubstituteUser branch below (see api.send_mail).
   -- A session of a public application is not let in by group 'system'.
-  IF session_user <> 'kernel' THEN
-    IF NOT IsUserRole(GetGroup('message'))
-       AND (NOT IsUserRole(GetGroup('system'), session_userid()) OR IsPublicClientSession()) THEN
-      PERFORM AccessDenied();
-    END IF;
-  END IF;
+  PERFORM CheckMessageSender();
 
   IF IsUserRole(GetGroup('system'), session_userid()) THEN
     SELECT secret INTO vOAuthSecret FROM oauth2.audience WHERE code = session_username();
@@ -626,12 +608,7 @@ DECLARE
 BEGIN
   -- Guard before the SubstituteUser branch below (see api.send_mail).
   -- A session of a public application is not let in by group 'system'.
-  IF session_user <> 'kernel' THEN
-    IF NOT IsUserRole(GetGroup('message'))
-       AND (NOT IsUserRole(GetGroup('system'), session_userid()) OR IsPublicClientSession()) THEN
-      PERFORM AccessDenied();
-    END IF;
-  END IF;
+  PERFORM CheckMessageSender();
 
   IF IsUserRole(GetGroup('system'), session_userid()) THEN
     SELECT secret INTO vOAuthSecret FROM oauth2.audience WHERE code = session_username();

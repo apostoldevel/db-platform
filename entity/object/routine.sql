@@ -114,6 +114,7 @@ $$ LANGUAGE plpgsql
  * @param {text} pText - New description (NULL preserves existing)
  * @param {uuid} pLocale - Target locale (NULL = all locales)
  * @return {void}
+ * @throws AccessDenied - When a new parent is one the caller does not see (CheckObjectTarget)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION EditObject (
@@ -128,6 +129,10 @@ AS $$
 DECLARE
   l         record;
 BEGIN
+  IF pParent IS NOT NULL THEN
+    PERFORM CheckObjectTarget(pParent, (SELECT parent FROM db.object WHERE id = pId));
+  END IF;
+
   UPDATE db.object
      SET type = coalesce(pType, type),
          parent = CheckNull(coalesce(pParent, parent, null_uuid()))

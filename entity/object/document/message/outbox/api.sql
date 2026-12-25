@@ -60,6 +60,7 @@ $$ LANGUAGE SQL
  * @param {text} pLabel - Display label
  * @param {text} pDescription - Description
  * @return {uuid} - Identifier of the created outbox message
+ * @throws AccessDenied - When the caller may not send messages (CheckMessageSender)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.add_outbox (
@@ -75,6 +76,8 @@ CREATE OR REPLACE FUNCTION api.add_outbox (
 ) RETURNS       uuid
 AS $$
 BEGIN
+  PERFORM CheckMessageSender();
+
   RETURN CreateMessage(pParent, GetType('message.outbox'), pAgent, pCode, pProfile, pAddress, pSubject, pContent, pLabel, pDescription);
 END;
 $$ LANGUAGE plpgsql

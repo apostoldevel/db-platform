@@ -912,7 +912,7 @@ GRANT SELECT ON api.object_link TO administrator;
  * @param {text} pKey - Relationship key
  * @param {timestamptz} pDateFrom - Effective date
  * @return {SETOF api.object_link} - The created or updated link record
- * @throws AccessDenied - When the user lacks update access to the source object
+ * @throws AccessDenied - When the user lacks update access to the source object or does not see the target (CheckObjectTarget)
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.set_object_link (
@@ -928,6 +928,8 @@ BEGIN
   IF NOT CheckObjectAccess(pObject, B'010') THEN
     PERFORM AccessDenied();
   END IF;
+
+  PERFORM CheckObjectTarget(pLinked);
 
   uId := SetObjectLink(pObject, pLinked, coalesce(pKey, pLinked::text), coalesce(pDateFrom, oper_date()));
 
@@ -1689,8 +1691,18 @@ BEGIN
   IF device IS NOT NULL THEN
     sSerial := device->>'serial';
     IF sSerial IS NOT NULL THEN
-      SELECT id, identity INTO r FROM db.device WHERE serial = sSerial;
-      pData := pData || jsonb_build_object('device', device || jsonb_build_object('id', r.id, 'identity', r.identity));
+      -- The device is named only to a caller who reads it, and only when the
+      -- serial number (unique within a model) names one. Otherwise the data is
+      -- kept as sent, without an error: a refusal would tell that it exists.
+      SELECT min(d.id::text)::uuid AS id, min(d.identity) AS identity, count(*) AS total INTO r
+        FROM db.device d
+       WHERE d.serial = sSerial
+         AND CheckObjectAccess(d.id, B'100')
+         AND CheckObjectArea(d.id);
+
+      IF r.total = 1 THEN
+        pData := pData || jsonb_build_object('device', device || jsonb_build_object('id', r.id, 'identity', r.identity));
+      END IF;
     END IF;
   END IF;
 
