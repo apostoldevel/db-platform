@@ -3,10 +3,15 @@
 --------------------------------------------------------------------------------
 
 /**
- * @brief Retrieve notifications since a given date, filtered by object-level access control.
+ * @brief Retrieve notifications since a given date, filtered by object-level access control and by area.
  * @param {timestamptz} pDateFrom - Start timestamp (inclusive)
  * @param {uuid} pUserId - User whose permissions are checked; defaults to current session user
  * @return {SETOF Notification} - Accessible notification rows
+ * @note Of the objects pUserId may read: an object that is not a document, a
+ *       document of the session's area tree (the rule of CheckObjectArea), or an
+ *       object read is granted on to pUserId personally, not to a group. An
+ *       administrator and the bot are not bound by the area. The area tree and
+ *       that exemption are the session's, not those of pUserId.
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION Notification (
@@ -18,15 +23,49 @@ AS $$
     WITH member_group AS (
         SELECT pUserId AS userid UNION SELECT userid FROM db.member_group WHERE member = pUserId
     )
-    SELECT a.object, bit_or(a.allow) & ~bit_or(a.deny) AS mask
+    SELECT a.object, bit_or(a.allow) & ~bit_or(a.deny) AS mask,
+           bool_or(a.userid = pUserId AND a.allow & B'100' = B'100') AS own
       FROM db.notification n INNER JOIN db.aou       a ON n.object = a.object
                              INNER JOIN member_group m ON a.userid = m.userid
      WHERE n.datetime >= pDateFrom
      GROUP BY a.object
+  ), given AS (
+    SELECT a.object
+      FROM access a LEFT JOIN db.document d ON a.object = d.id
+     WHERE a.mask & B'100' = B'100'
+       AND ((SELECT IsAdminOrBot()) OR a.own OR d.id IS NULL OR d.area IN (SELECT id FROM DocumentAreaTreeId))
   )
-  SELECT n.* FROM Notification n INNER JOIN access a ON n.object = a.object AND a.mask & B'100' = B'100'
+  -- IS TRUE keeps the set a hashed subplan: joined, it is taken for a few rows
+  -- and read once for every notification.
+  SELECT n.* FROM Notification n
    WHERE n.datetime >= pDateFrom
+     AND (n.object IN (SELECT object FROM given)) IS TRUE
 $$ LANGUAGE SQL STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- FUNCTION CheckNotificationArea ----------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Whether the area lets the events of an object through to a user.
+ * @param {uuid} pObject - Object identifier
+ * @param {uuid} pUserId - User the event is for; defaults to current session user
+ * @return {boolean} - true if the area does not keep the event from the user
+ * @note The area is the session's, not that of pUserId. A configuration may
+ *       redefine the function where users are given events by more than the area.
+ * @see CheckObjectArea, FilterListener
+ * @since 1.2.74
+ */
+CREATE OR REPLACE FUNCTION CheckNotificationArea (
+  pObject       uuid,
+  pUserId       uuid DEFAULT current_userid()
+) RETURNS       boolean
+AS $$
+BEGIN
+  RETURN CheckObjectArea(pObject);
+END;
+$$ LANGUAGE plpgsql
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;
 

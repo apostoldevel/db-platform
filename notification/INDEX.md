@@ -48,15 +48,17 @@ All FK columns have `ON DELETE CASCADE`.
 | `api.notification` | Passthrough from `Notification` |
 | `api.object_method_history` | Passthrough from `ObjectMethodHistory` |
 
-## Functions (kernel schema) — 4
+## Functions (kernel schema) — 7
 
 | Function | Returns | Purpose |
 |----------|---------|---------|
 | `CreateNotification(pEntity, pClass, pAction, pMethod, pStateOld, pStateNew, pObject, pUserId, pDateTime)` | `uuid` | Direct insert |
 | `EditNotification(pId, ...)` | `void` | Coalesce-based update |
+| `DeleteNotification(pId)` | `void` | Delete a notification by id |
 | `AddNotification(pClass, pAction, pMethod, pStateOld, pStateNew, pObject, pUserId, pDateTime)` | `void` | Convenience: auto-looks up entity from class |
 | `MuteNotification(pObject, pMethod)` | `void` | Called by an event handler whose run is no news: the notification of this run is stored but not sent on `notify`, unless the state changed; the mark lives to the end of the transaction and is taken once |
-| `Notification(pDateFrom, pUserId)` | `SETOF Notification` | Access-controlled query: filters by aou mask `B'100'` with group membership expansion |
+| `Notification(pDateFrom, pUserId)` | `SETOF Notification` | Access-controlled query: aou mask `B'100'` with group membership expansion, and the area of a document (the session's area tree); an object granted to the user personally is given in any area, an administrator and the bot are not bound by the area (1.2.74) |
+| `CheckNotificationArea(pObject, pUserId)` | `boolean` | Whether the area lets the events of an object through to a user of the publisher `notify`: `CheckObjectArea` of the session; a configuration may redefine it (1.2.74) |
 
 ## Functions (api schema) — 8
 
