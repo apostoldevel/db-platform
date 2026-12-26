@@ -1630,7 +1630,7 @@ GRANT SELECT ON api.object_coordinates TO administrator;
 -- api.object_coordinates ------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
- * @brief List object coordinates valid at a given date.
+ * @brief List object coordinates valid at a given date, of the objects the list shows.
  * @param {timestamptz} pDateFrom - Point-in-time date
  * @return {SETOF api.object_coordinates} - Coordinate records
  * @since 1.0.0
@@ -1639,7 +1639,7 @@ CREATE OR REPLACE FUNCTION api.object_coordinates (
   pDateFrom     timestamptz
 ) RETURNS       SETOF api.object_coordinates
 AS $$
-  SELECT * FROM ObjectCoordinates(pDateFrom);
+  SELECT * FROM api.object_coordinates WHERE validFromDate <= pDateFrom AND validToDate > pDateFrom;
 $$ LANGUAGE SQL
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;

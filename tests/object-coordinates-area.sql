@@ -4,8 +4,9 @@
 -- Who reads the coordinates of an object: whoever may read the object and has
 -- it in the area of the session, the same as its data. Every road answers
 -- alike: the route /object/geolocation, the two functions that return JSON,
--- the function by code, the list and the count. Who writes them: whoever may
--- update the object and has it in the area of the session, by the routes
+-- the function by code, the list, the count and the function by date. Who
+-- writes them: whoever may update the object and has it in the area of the
+-- session, by the routes
 -- /object/geolocation and /object/geolocation/set and by the three functions.
 -- The calls are made under the session role daemon, the role of the API.
 \set ON_ERROR_STOP on
@@ -93,7 +94,7 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
 
 -- What a person whose session is in an area gets by every road:
--- route, route with an array, json, jsonb, by code, list, count, and the data.
+-- route, route with an array, json, jsonb, by code, list, count, by date, and the data.
 CREATE FUNCTION geo_test.roads(pPerson text, pPlace text, pThing text) RETURNS text
 AS $$
 DECLARE
@@ -115,6 +116,7 @@ BEGIN
     geo_test.road('SELECT string_agg(r::text, '','') FROM api.get_object_coordinates($1, ''default'', now()) r', uId),
     geo_test.road('SELECT string_agg(r::text, '','') FROM api.list_object_coordinates(null, jsonb_build_object(''object'', $1)) r', uId),
     geo_test.road('SELECT $1 FROM api.count_object_coordinates(null, jsonb_build_object(''object'', $1)) n WHERE n > 0', uId),
+    geo_test.road('SELECT string_agg(r::text, '','') FROM api.object_coordinates(now()) r WHERE r.object = $1', uId),
     geo_test.road('SELECT api.get_object_data_json($1)', uId));
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
@@ -170,25 +172,25 @@ SET SESSION AUTHORIZATION daemon;
 
 SELECT * FROM no_plan();
 
--- The function by code, the list and the count leave out a document of another area; the
--- others refuse it.
-SELECT is(roads('reader', 'one', 'doc'), 'shown shown shown shown shown shown shown shown',
+-- The function by code, the list, the count and the function by date leave out a
+-- document of another area; the others refuse it.
+SELECT is(roads('reader', 'one', 'doc'), 'shown shown shown shown shown shown shown shown shown',
           'the right and the area: shown');
-SELECT is(roads('reader', 'one', 'deep'), 'shown shown shown shown shown shown shown shown',
+SELECT is(roads('reader', 'one', 'deep'), 'shown shown shown shown shown shown shown shown shown',
           'the area may lie below the one of the session');
-SELECT is(roads('reader', 'two', 'doc'), 'ERR-400-001 ERR-400-001 ERR-400-001 ERR-400-001 empty empty empty ERR-400-001',
+SELECT is(roads('reader', 'two', 'doc'), 'ERR-400-001 ERR-400-001 ERR-400-001 ERR-400-001 empty empty empty empty ERR-400-001',
           'the same user, the session in another area: not shown');
-SELECT is(roads('reader', 'below', 'doc'), 'ERR-400-001 ERR-400-001 ERR-400-001 ERR-400-001 empty empty empty ERR-400-001',
+SELECT is(roads('reader', 'below', 'doc'), 'ERR-400-001 ERR-400-001 ERR-400-001 ERR-400-001 empty empty empty empty ERR-400-001',
           'the area above the one of the session is another area');
-SELECT is(roads('reader', 'two', 'plain'), 'shown shown shown shown shown shown shown shown',
+SELECT is(roads('reader', 'two', 'plain'), 'shown shown shown shown shown shown shown shown shown',
           'an object without an area goes by the right alone');
-SELECT is(roads('no_right', 'one', 'doc'), 'ERR-400-001 ERR-400-001 ERR-400-001 ERR-400-001 ERR-400-001 empty empty ERR-400-001',
+SELECT is(roads('no_right', 'one', 'doc'), 'ERR-400-001 ERR-400-001 ERR-400-001 ERR-400-001 ERR-400-001 empty empty empty ERR-400-001',
           'the area without the right: refused');
-SELECT is(roads('no_right', 'one', 'plain'), 'ERR-400-001 ERR-400-001 ERR-400-001 ERR-400-001 ERR-400-001 empty empty ERR-400-001',
+SELECT is(roads('no_right', 'one', 'plain'), 'ERR-400-001 ERR-400-001 ERR-400-001 ERR-400-001 ERR-400-001 empty empty empty ERR-400-001',
           'no right to an object without an area: refused');
-SELECT is(roads('admin', 'one', 'doc'), 'shown shown shown shown shown shown shown shown',
+SELECT is(roads('admin', 'one', 'doc'), 'shown shown shown shown shown shown shown shown shown',
           'an administrator in the area: shown');
-SELECT is(roads('admin', 'two', 'doc'), 'ERR-400-001 ERR-400-001 ERR-400-001 ERR-400-001 empty empty empty ERR-400-001',
+SELECT is(roads('admin', 'two', 'doc'), 'ERR-400-001 ERR-400-001 ERR-400-001 ERR-400-001 empty empty empty empty ERR-400-001',
           'an administrator, the session in another area: not shown');
 
 SELECT is(writes('writer', 'one', 'doc'), 'written', 'the right to update and the area: written');
