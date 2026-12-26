@@ -176,6 +176,7 @@ DECLARE
   vField        text;
   vCompare      text;
   vValue        text;
+  vType         text;
   vLStr         text;
   vRStr         text;
   vExpr         text;
@@ -349,11 +350,39 @@ BEGIN
           END IF;
         END IF;
 
-        IF vCompare IN ('AND', 'OR', 'XOR', 'NOT') THEN
-          vValue := vValue || ' = ' || vValue;
+        -- The pattern is checked before the query is built: LIKE does not take an odd
+        -- number of trailing backslashes, a regular expression has to compile.
+        IF vCompare IN ('LKE', 'IKE') AND (length(r.value) - length(rtrim(r.value, E'\\'))) % 2 = 1 THEN
+          RAISE EXCEPTION 'LIKE pattern must not end with escape character' USING ERRCODE = 'invalid_escape_sequence';
+        ELSIF vCompare IN ('PSX', 'PSN') THEN
+          PERFORM '' ~ r.value;
+        ELSIF vCompare IN ('PSI', 'PIN') THEN
+          PERFORM '' ~* r.value;
+        ELSIF vCompare = 'SIM' THEN
+          PERFORM '' SIMILAR TO r.value;
         END IF;
 
-        vExpr := vLStr || vField || GetCompare(vCompare) || vValue || vRStr;
+        vExpr := vField || GetCompare(vCompare) || vValue;
+
+        IF vCompare IN ('AND', 'OR', 'XOR', 'NOT') THEN
+          vExpr := vExpr || ' = ' || vValue;
+
+          -- Bit strings of different lengths and addresses of different families
+          -- have no bitwise operation: such a row does not match.
+          SELECT format_type(atttypid, null) INTO vType
+            FROM pg_attribute
+           WHERE attrelid = to_regclass(pScheme || '.' || pTable)
+             AND attname = lower(r.field)
+             AND NOT attisdropped;
+
+          IF vType IN ('bit', 'bit varying') THEN
+            vExpr := 'CASE WHEN length(' || vField || ') = length(' || vValue || '::bit varying) THEN ' || vExpr || ' ELSE false END';
+          ELSIF vType IN ('inet', 'cidr') THEN
+            vExpr := 'CASE WHEN family(' || vField || ') = family(' || vValue || '::inet) THEN ' || vExpr || ' ELSE false END';
+          END IF;
+        END IF;
+
+        vExpr := vLStr || vExpr || vRStr;
 
         IF NOT coalesce(r.bound, false) THEN
           -- Count only the brackets that reach the text: a running depth below
