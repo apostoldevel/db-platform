@@ -125,22 +125,31 @@ DECLARE
   arResult      text[];
   vName         text;
 BEGIN
+  -- Read pg_proc directly: information_schema.parameters expands the arguments of
+  -- every routine in the database before the routine name can filter them.
   FOR r IN
-    SELECT ip.ordinal_position, ip.parameter_name,
-           CASE WHEN pDataType AND ip.data_type = 'ARRAY'
-                THEN format_type(format('%I.%I', ip.udt_schema, ip.udt_name)::regtype, NULL)
-                ELSE ip.data_type::text
+    SELECT a.ordinal_position, p.proargnames[a.ordinal_position] AS parameter_name,
+           CASE
+             WHEN t.typelem <> 0 AND t.typlen = -1 THEN
+               CASE WHEN pDataType THEN pg_catalog.format_type(t.oid, NULL) ELSE 'ARRAY' END
+             WHEN tn.nspname = 'pg_catalog' THEN pg_catalog.format_type(t.oid, NULL)
+             ELSE 'USER-DEFINED'
            END AS data_type
-      FROM information_schema.routines ir INNER JOIN information_schema.parameters ip ON ip.specific_name = ir.specific_name
-     WHERE ir.specific_schema = pSchema
-       AND ir.routine_name = pRoutine
-       AND ip.parameter_mode = 'IN'
-     ORDER BY ordinal_position
+      FROM pg_catalog.pg_namespace n
+           INNER JOIN pg_catalog.pg_proc p ON p.pronamespace = n.oid
+           CROSS JOIN LATERAL pg_catalog.unnest(coalesce(p.proallargtypes, p.proargtypes::oid[])) WITH ORDINALITY AS a(type, ordinal_position)
+           INNER JOIN pg_catalog.pg_type t ON t.oid = a.type
+           INNER JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace
+     WHERE n.nspname = pSchema
+       AND p.proname = pRoutine
+       AND (p.proargmodes IS NULL OR p.proargmodes[a.ordinal_position] IN ('i', 'v'))
+       AND (pg_catalog.pg_has_role(p.proowner, 'USAGE') OR pg_catalog.has_function_privilege(p.oid, 'EXECUTE'))
+     ORDER BY a.ordinal_position
   LOOP
-    vName := quote_ident(SubStr(r.parameter_name::text, pNameFrom));
+    vName := quote_ident(SubStr(nullif(r.parameter_name, ''), pNameFrom));
 
     IF pDataType THEN
-      arResult := array_append(arResult, vName || ' ' || r.data_type::text);
+      arResult := array_append(arResult, vName || ' ' || r.data_type);
     ELSE
       arResult := array_append(arResult, coalesce(pAlias || '.', '') || vName);
     END IF;
