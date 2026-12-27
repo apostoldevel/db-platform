@@ -318,9 +318,6 @@ $$ LANGUAGE sql STABLE
  * @brief Wake the addressee of the next waiting row of the same key after one of them
  *        was settled. The addressee is worked out again: for a route it may have
  *        changed since the row was written.
- * @note ack and nack hold the key lock. Calls to close from sweep or
- *       from take on expiry can miss a wake until the next sweep.
- *       Do not lock here: concurrent sweeps may visit keys in different orders.
  * @param {text} pChannel - Channel
  * @param {text} pKey - Key of the row that was settled
  * @return {void}
@@ -729,7 +726,7 @@ $$ LANGUAGE sql STABLE
  * @return {SETOF record} - (payload, key, token, attempts) when the row is the subscriber's to
  *         work on; NO ROWS when it is not (somebody else's, taken, waiting for an earlier row
  *         of its key, or closed here as expired) -- nothing to do
- * @note On an ordered channel a take that checks the order holds the key lock to the end
+ * @note On an ordered channel a take of a row whose key looks free holds a lock of the key to the end
  *       of the caller's transaction. Call it in a transaction of its own (autocommit): a transaction that
  *       goes on after it holds back every take of that key, and two that take rows of two keys in
  *       opposite orders deadlock.
@@ -796,10 +793,14 @@ BEGIN
   -- waiting rows written before it, so "the key is free" is no longer read off the earlier rows alone:
   -- two takes of two rows of one key could each see the other row waiting (its take not committed)
   -- and both take. The check therefore runs under a lock of the key held to the end of the
-  -- transaction: the second take waits for the first and reads what it committed.
-  -- Even a busy key must be checked under the lock: an uncommitted ack or retry
-  -- may already have chosen whom to wake before this row appeared.
+  -- transaction: the second take waits for the first and reads what it committed. A row seen held
+  -- back without the lock returns at once (as before priorities): the lock is taken only when the
+  -- key looks free, and the check is made again under it.
   IF c.affinity <> 'any' AND q.key IS NOT NULL THEN
+    IF notify.key_busy(q) THEN
+      RETURN;
+    END IF;
+
     PERFORM pg_advisory_xact_lock(hashtextextended('notify.queue:' || q.channel || ':' || q.key, 0));
 
     IF notify.key_busy(q) THEN
@@ -838,8 +839,6 @@ $$ LANGUAGE plpgsql
 
 /**
  * @brief Confirm a row. Call it in the SAME transaction that writes the result.
- * @note Finish the transaction here. Like take, ack locks an ordered key until
- *       commit. Transactions locking several keys must agree on their order.
  * @param {bigint} pId - Row
  * @param {bigint} pToken - The token notify.take returned
  * @return {void}
@@ -864,12 +863,6 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'ERR-40901: notify.ack: row % is not taken under token %', pId, pToken
       USING ERRCODE = 'NT409';
-  END IF;
-
-  -- Wait for any earlier take to release its row. A separate statement lets
-  -- wake_next see the committed result under READ COMMITTED.
-  IF r.key IS NOT NULL AND EXISTS (SELECT FROM notify.channel WHERE code = r.channel AND affinity <> 'any') THEN
-    PERFORM pg_advisory_xact_lock(hashtextextended('notify.queue:' || r.channel || ':' || r.key, 0));
   END IF;
 
   PERFORM notify.wake_next(r.channel, r.key);
@@ -923,8 +916,6 @@ $$ LANGUAGE plpgsql
  * @brief Refuse a row the subscriber took: give it out again if a repeat is allowed,
  *        otherwise close it and call on_abandon. A reason that starts with `unsent:` on the
  *        first delivery says the row never left: it goes back whatever the repeats say.
- * @note A refusal locks an ordered key until commit. As with ack, acquire
- *       multiple keys in a consistent order.
  * @param {bigint} pId - Row
  * @param {bigint} pToken - The token notify.take returned
  * @param {text} pError - Why
@@ -952,11 +943,6 @@ BEGIN
 
   SELECT * INTO c FROM notify.channel WHERE code = q.channel;
 
-  -- Serialize both retry and close with the order check in take.
-  IF c.affinity <> 'any' AND q.key IS NOT NULL THEN
-    PERFORM pg_advisory_xact_lock(hashtextextended('notify.queue:' || q.channel || ':' || q.key, 0));
-  END IF;
-
   -- A refusal that says the row was NOT sent ("unsent: ...") on its first delivery is no repeat: a row
   -- that never left may go back to the queue whatever max_attempts and resend_enabled say -- both
   -- are about sending again what was sent. Without this a channel with no repeats (max_attempts 0, the
@@ -968,17 +954,14 @@ BEGIN
   THEN
     nTarget := notify.pick_target(q.channel, c.affinity, q.key, c.target_fn, c.alive);
 
+    -- the repeat is woken here: woken keeps the sweep from offering it elsewhere at once
     UPDATE notify.queue
        SET state = 0, owner = NULL, token = NULL, taken = NULL, lease_until = NULL,
            target = nTarget, error = pError,
-           woken = CASE WHEN (c.affinity = 'any' OR q.key IS NULL) AND nTarget IS NOT NULL
-                        THEN clock_timestamp() ELSE woken END
+           woken = CASE WHEN nTarget IS NOT NULL THEN clock_timestamp() ELSE woken END
      WHERE id = q.id;
 
-    -- A higher priority row may have arrived while this one was taken.
-    IF c.affinity <> 'any' AND q.key IS NOT NULL THEN
-      PERFORM notify.wake_next(q.channel, q.key);
-    ELSIF nTarget IS NOT NULL THEN
+    IF nTarget IS NOT NULL THEN
       PERFORM notify.wake(q.channel, q.id, nTarget);
     END IF;
   ELSE
