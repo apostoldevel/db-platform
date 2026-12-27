@@ -227,4 +227,22 @@ BEGIN
   RAISE NOTICE 'notification-area, redefined: ok';
 END $$;
 
+-- Give the API row a field absent from the kernel row. The road compares
+-- the entire event payload with the API row, including this field.
+RESET SESSION AUTHORIZATION;
+SET SESSION AUTHORIZATION kernel;
+
+CREATE OR REPLACE VIEW api.notification AS
+  SELECT n.*, true AS from_api FROM kernel.Notification n;
+
+RESET SESSION AUTHORIZATION;
+SET SESSION AUTHORIZATION daemon;
+
+DO $$
+BEGIN
+  ASSERT note_test.road('notify', 'member', 'one') = 'below one plain two', 'notify must return the extended API row';
+  ASSERT note_test.road('mixed', 'member', 'one') = 'below one plain two', 'mixed must include the extended API row';
+  RAISE NOTICE 'notification-area, extended API view: ok';
+END $$;
+
 ROLLBACK;

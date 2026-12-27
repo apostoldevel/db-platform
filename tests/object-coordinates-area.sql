@@ -161,6 +161,24 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
 
+-- Two consecutive periods for the same object and code.
+SELECT NewObjectCoordinates(id, 'history', 11, 20, pDateFrom => now() - interval '1 day')
+  FROM geo_test.thing WHERE code = 'doc';
+SELECT NewObjectCoordinates(id, 'history', 12, 20, pDateFrom => now())
+  FROM geo_test.thing WHERE code = 'doc';
+
+CREATE FUNCTION geo_test.latitudes(pDate timestamptz) RETURNS numeric[]
+AS $$
+BEGIN
+  PERFORM SetSessionArea((SELECT id FROM geo_test.place WHERE code = 'one'), session)
+    FROM geo_test.person WHERE code = 'reader';
+  PERFORM SessionIn(session, 'geo test', '127.0.0.1') FROM geo_test.person WHERE code = 'reader';
+
+  RETURN ARRAY(SELECT latitude FROM api.object_coordinates(pDate)
+                WHERE object = (SELECT id FROM geo_test.thing WHERE code = 'doc') AND code = 'history');
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = kernel, public, pg_temp;
+
 GRANT USAGE ON SCHEMA geo_test TO daemon;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA geo_test TO daemon;
 
@@ -202,6 +220,9 @@ SELECT is(writes('reader', 'one', 'doc'), 'ERR-400-001', 'the right to read does
 SELECT is(writes('no_right', 'one', 'plain'), 'ERR-400-001', 'no right to an object without an area: not written');
 SELECT is(writes('admin', 'one', 'doc'), 'written', 'an administrator in the area: written');
 SELECT is(writes('admin', 'two', 'doc'), 'ERR-400-001', 'an administrator, the session in another area: not written');
+
+SELECT is(latitudes(now() - interval '1 second'), ARRAY[11::numeric], 'only the earlier coordinates before the change');
+SELECT is(latitudes(now()), ARRAY[12::numeric], 'only the new coordinates at the change');
 
 SELECT * FROM finish();
 ROLLBACK;
