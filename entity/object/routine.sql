@@ -517,20 +517,30 @@ DECLARE
   dtDateFrom    timestamptz;
   dtDateTo      timestamptz;
 BEGIN
+  -- Serialize changes even when the object has no history yet. Read the
+  -- periods in a separate statement so a waiting writer sees the new end.
+  PERFORM FROM db.object WHERE id = pObject FOR NO KEY UPDATE;
+
+  -- Non-overlapping periods: only the last nonempty period started by
+  -- this date can contain it. Check its end after the backward index scan.
   SELECT id, validFromDate, validToDate INTO uId, dtDateFrom, dtDateTo
-    FROM db.object_state
-   WHERE object = pObject
-     AND validFromDate <= pDateFrom
-     AND validToDate > pDateFrom;
+    FROM (SELECT id, validFromDate, validToDate
+            FROM db.object_state
+           WHERE object = pObject
+             AND validFromDate <= pDateFrom
+             AND validFromDate < validToDate
+           ORDER BY validFromDate DESC, validToDate DESC
+           LIMIT 1) AS period
+   WHERE validToDate > pDateFrom;
 
   IF coalesce(dtDateFrom, MINDATE()) = pDateFrom THEN
     UPDATE db.object_state SET State = pState
-     WHERE object = pObject
+     WHERE id = uId
        AND validFromDate <= pDateFrom
        AND validToDate > pDateFrom;
   ELSE
     UPDATE db.object_state SET validToDate = pDateFrom
-     WHERE object = pObject
+     WHERE id = uId
        AND validFromDate <= pDateFrom
        AND validToDate > pDateFrom;
 
