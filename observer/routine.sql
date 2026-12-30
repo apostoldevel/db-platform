@@ -712,12 +712,10 @@ $$ LANGUAGE sql
  * @param {text} pIdentity - Subscription identity
  * @param {jsonb} pData - Event payload containing publisher-specific fields to match against the filter
  * @return {boolean} - true if the event passes filter checks and access control
- * @note A notify event is for the listener who may read the object
- *       (CheckObjectAccess) and is not kept from it by the area: an
- *       administrator, the bot, a user read is granted to personally, or anyone
- *       CheckNotificationArea lets it through to (the session's area tree holds
- *       the object). The session is the listener's: daemon.observer enters it.
- * @see DoFilterListener, EventListener
+ * @note A notify event is for the listener CheckNotificationAccess gives the
+ *       events of the object to; the journal of the notifications is read by the
+ *       same check. The session is the listener's: daemon.observer enters it.
+ * @see CheckNotificationAccess, DoFilterListener, EventListener
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION FilterListener (
@@ -758,21 +756,12 @@ BEGIN
     SELECT * INTO d FROM jsonb_to_record(pData) AS x(id uuid, entity uuid, class uuid, action uuid, method uuid, object uuid);
     SELECT * INTO n FROM Notification WHERE id = d.id;
 
-    IF (coalesce(n.entitycode = ANY (JsonbToStrArray(f.entities)), true) AND
-        coalesce(n.classcode  = ANY (JsonbToStrArray(f.classes)),  true) AND
-        coalesce(n.actioncode = ANY (JsonbToStrArray(f.actions)),  true) AND
-        coalesce(n.methodcode = ANY (JsonbToStrArray(f.methods)),  true) AND
-        coalesce(d.object     = ANY (JsonbToUUIDArray(f.objects)), true) AND
-        CheckObjectAccess(d.object, B'100', uUserId)) IS NOT TRUE THEN
-      RETURN false;
-    END IF;
-
-    IF IsAdminOrBot(uUserId) THEN
-      RETURN true;
-    END IF;
-
-    RETURN EXISTS (SELECT FROM db.aou a WHERE a.object = d.object AND a.userid = uUserId AND a.allow & B'100' = B'100') OR
-           CheckNotificationArea(d.object, uUserId);
+    RETURN coalesce(n.entitycode = ANY (JsonbToStrArray(f.entities)), true) AND
+           coalesce(n.classcode  = ANY (JsonbToStrArray(f.classes)),  true) AND
+           coalesce(n.actioncode = ANY (JsonbToStrArray(f.actions)),  true) AND
+           coalesce(n.methodcode = ANY (JsonbToStrArray(f.methods)),  true) AND
+           coalesce(d.object     = ANY (JsonbToUUIDArray(f.objects)), true) AND
+           CheckNotificationAccess(d.object, uUserId);
 
   WHEN 'notice' THEN
 

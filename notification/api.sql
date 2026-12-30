@@ -40,15 +40,15 @@ $$ LANGUAGE SQL
  * @brief Retrieve a single notification by identifier.
  * @param {uuid} pId - Notification identifier
  * @return {SETOF api.notification} - Matching notification row
- * @note An administrator reads any row; anyone else a row of an object he may
- *       read (CheckObjectAccess, CheckObjectArea).
+ * @note An administrator reads any row; anyone else a row of an object whose
+ *       events he is given (CheckNotificationAccess).
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.get_notification (
   pId       uuid
 ) RETURNS   SETOF api.notification
 AS $$
-  SELECT * FROM api.notification WHERE id = pId AND ((SELECT IsAdmin()) OR (CheckObjectAccess(object, B'100') AND CheckObjectArea(object)));
+  SELECT * FROM api.notification WHERE id = pId AND ((SELECT IsAdmin()) OR CheckNotificationAccess(object));
 $$ LANGUAGE SQL
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;
@@ -62,7 +62,8 @@ $$ LANGUAGE SQL
  * @param {jsonb} pFilter - Exact-match filter object
  * @return {SETOF bigint} - Record count
  * @note An administrator reads every row; anyone else the rows of the objects
- *       he names and may read (ObjectReadBound); none when he names none.
+ *       he names and is given the events of (NotificationReadBound); none when
+ *       he names none.
  * @since 1.2.1
  */
 CREATE OR REPLACE FUNCTION api.count_notification (
@@ -74,7 +75,7 @@ DECLARE
   jFilter    jsonb := pFilter;
 BEGIN
   IF NOT IsAdmin() THEN
-    jFilter := ObjectReadBound(pSearch, pFilter);
+    jFilter := NotificationReadBound(pSearch, pFilter);
     IF jFilter IS NULL THEN
       RETURN NEXT 0;
       RETURN;
@@ -99,7 +100,8 @@ $$ LANGUAGE plpgsql
  * @param {jsonb} pOrderBy - Array of column names to sort by
  * @return {SETOF api.notification} - Matching notification rows
  * @note An administrator reads every row; anyone else the rows of the objects
- *       he names and may read (ObjectReadBound); none when he names none.
+ *       he names and is given the events of (NotificationReadBound); none when
+ *       he names none.
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION api.list_notification (
@@ -114,7 +116,7 @@ DECLARE
   jFilter    jsonb := pFilter;
 BEGIN
   IF NOT IsAdmin() THEN
-    jFilter := ObjectReadBound(pSearch, pFilter);
+    jFilter := NotificationReadBound(pSearch, pFilter);
     IF jFilter IS NULL THEN
       RETURN;
     END IF;
@@ -135,17 +137,15 @@ $$ LANGUAGE plpgsql
 --------------------------------------------------------------------------------
 /**
  * @brief The notifications the current user may read: an administrator reads
- *        all, anyone else those about objects CheckObjectAccess lets him read.
- *        api.notification is unfiltered (an administrator's view), and the
- *        AOU of Notification() alone is granted per group — a group spans
- *        companies — so the read goes through CheckObjectAccess (AOU and the
- *        class mask) and CheckObjectArea (the area: what separates tenants
- *        on the platform), as get_object_file does; a configuration may add
- *        its own barrier to CheckObjectAccess. security_barrier keeps the
- *        caller's search and filter above the access condition.
+ *        all, anyone else those whose live event he is given
+ *        (CheckNotificationAccess: the right to read the object and the area,
+ *        what separates tenants on the platform). api.notification is
+ *        unfiltered (an administrator's view); a configuration may add its own
+ *        barrier to the check. security_barrier keeps the caller's search and
+ *        filter above the access condition.
  *
  *        A member of system and a session on the apibot or kernel connection
- *        pass CheckObjectAccess and read everything: on /api/v2 the route
+ *        pass the check and read everything: on /api/v2 the route
  *        guards keep system out, and /api/v1 has no route to this view.
  *        count and an unbounded list scan the whole journal — give a date
  *        (datetime) when the journal is large. For a caller that is not an
@@ -156,7 +156,7 @@ CREATE OR REPLACE VIEW api.my_notification WITH (security_barrier)
 AS
   SELECT n.*
     FROM Notification n
-   WHERE (SELECT IsAdmin()) OR (CheckObjectAccess(n.object, B'100') AND CheckObjectArea(n.object));
+   WHERE (SELECT IsAdmin()) OR CheckNotificationAccess(n.object);
 
 --------------------------------------------------------------------------------
 -- api.my_notification ---------------------------------------------------------

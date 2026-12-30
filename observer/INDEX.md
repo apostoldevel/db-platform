@@ -65,7 +65,7 @@ Pub/Sub event system. Publishers emit events; listeners subscribe with filters a
 
 | Function | Returns | Purpose |
 |----------|---------|---------|
-| `FilterListener(pPublisher, pSession, pIdentity, pData)` | `boolean` | Test if listener matches event data (includes `CheckObjectAccess`; for `notify` also the area of the object, `CheckNotificationArea`, except for an administrator, the bot and an object granted to the user personally, 1.2.74) |
+| `FilterListener(pPublisher, pSession, pIdentity, pData)` | `boolean` | Test if listener matches event data (includes `CheckObjectAccess`; for `notify` — `CheckNotificationAccess`, the check the journal is read by, 1.2.76) |
 | `DoFilterListener(pPublisher, pSession, pIdentity, pData)` | `boolean` | Extension point (returns false) |
 | `EventListener(pPublisher, pSession, pIdentity, pData)` | `SETOF json` | Dispatch: route event to matching listeners, support `notify`/`object`/`mixed`/`hook` return types; the notification is read from `api.notification` (1.2.74) |
 | `DoEventListener(pPublisher, pSession, pIdentity, pData)` | `SETOF json` | Extension point (returns pData) |

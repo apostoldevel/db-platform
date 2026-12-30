@@ -1,17 +1,18 @@
 -- Run as a superuser on a disposable, initialized database. Everything is
 -- rolled back.
 --
--- Which notifications a user is given by the journal since a moment
--- (api.notification) and by the events of the publisher "notify"
--- (daemon.observer): those of the objects he may read, bound by the area of the
+-- Which notifications a user is given by the journal (api.notification since a
+-- moment, api.get_notification, api.list_notification with its count,
+-- api.my_notification) and by the events of the publisher "notify"
+-- (daemon.observer): the same by every road (CheckNotificationAccess), those of the objects he may read, bound by the area of the
 -- session as the objects themselves are. An object that is not a document has no
 -- area; an object read is granted on to the user personally is given in any
 -- area; an administrator and the bot are not bound by the area. A denial of read
 -- is stronger than a personal grant. An event carries the row api.notification
 -- gives, by every type of a listener that carries a notification.
--- A configuration may redefine CheckNotificationArea: the events then go by its
--- answer for the object and the listener, after the right to read; the journal
--- since a moment keeps to the area.
+-- A configuration may redefine CheckNotificationArea: the events and the journal
+-- then go by its answer for the object and the user, after the right to read.
+-- An object without a row of the access list for the user goes by its mask.
 -- The calls are made under the session role daemon, the role of the API.
 \set ON_ERROR_STOP on
 \pset pager off
@@ -137,6 +138,25 @@ BEGIN
     RETURN (SELECT coalesce(string_agg(x.code, ' ' ORDER BY x.code), '') FROM api.notification(now() - interval '1 minute') n INNER JOIN note_test.thing x ON x.note = n.id);
   END IF;
 
+  IF pRoad = 'get' THEN
+    RETURN (SELECT coalesce(string_agg(x.code, ' ' ORDER BY x.code), '') FROM note_test.thing x, LATERAL api.get_notification(x.note) n);
+  END IF;
+
+  IF pRoad = 'list' THEN
+    w := (SELECT jsonb_build_object('object', jsonb_agg(id)) FROM note_test.thing);
+    RETURN (SELECT coalesce(string_agg(x.code, ' ' ORDER BY x.code), '') || CASE WHEN count(*) <> (SELECT c FROM api.count_notification(null, w) c) THEN ', the count differs' ELSE '' END
+              FROM api.list_notification(null, w) n INNER JOIN note_test.thing x ON x.note = n.id);
+  END IF;
+
+  IF pRoad = 'search' THEN
+    w := (SELECT jsonb_build_array(jsonb_build_object('field', 'object', 'compare', 'IN', 'valarr', jsonb_agg(id))) FROM note_test.thing);
+    RETURN (SELECT coalesce(string_agg(x.code, ' ' ORDER BY x.code), '') FROM api.list_notification(w) n INNER JOIN note_test.thing x ON x.note = n.id);
+  END IF;
+
+  IF pRoad = 'mine' THEN
+    RETURN (SELECT coalesce(string_agg(x.code, ' ' ORDER BY x.code), '') FROM api.my_notification(now() - interval '1 minute') n INNER JOIN note_test.thing x ON x.note = n.id);
+  END IF;
+
   FOR t IN SELECT x.code, x.note, to_jsonb(n) AS data FROM note_test.thing x INNER JOIN db.notification n ON n.id = x.note ORDER BY x.code
   LOOP
     FOR e IN SELECT o::jsonb FROM daemon.observer('notify', p.session, pRoad, t.data, 'note test', '127.0.0.1') o
@@ -167,7 +187,7 @@ DECLARE
 BEGIN
   ASSERT session_user = 'daemon', format('the probe must run as daemon, not %s', session_user);
 
-  FOR r IN SELECT x.*, road, note_test.road(road, person, place) AS given FROM note_test.expected x CROSS JOIN unnest(ARRAY['since', 'notify', 'mixed']) road
+  FOR r IN SELECT x.*, road, note_test.road(road, person, place) AS given FROM note_test.expected x CROSS JOIN unnest(ARRAY['since', 'get', 'list', 'search', 'mine', 'notify', 'mixed']) road
   LOOP
     IF r.given IS DISTINCT FROM r.things THEN
       arBroken := arBroken || format('%s, session in "%s", %s: given "%s", expected "%s"', r.person, r.place, r.road, r.given, r.things);
@@ -208,7 +228,12 @@ DECLARE
   arBroken  text[];
 BEGIN
   FOR r IN SELECT x.*, note_test.road(x.road, x.person, x.place) AS given
-             FROM (VALUES ('member',   'one',   'since',  'below one plain'),
+             FROM (VALUES ('member',   'one',   'since',  'below one plain two'),
+                          ('member',   'one',   'get',    'below one plain two'),
+                          ('member',   'one',   'list',   'below one plain two'),
+                          ('member',   'one',   'mine',   'below one plain two'),
+                          ('denied',   'one',   'since',  ''),
+                          ('no_right', 'one',   'since',  ''),
                           ('member',   'one',   'notify', 'below one plain two'),
                           ('member',   'one',   'mixed',  'below one plain two'),
                           ('member',   'below', 'notify', 'below plain two'),
@@ -225,6 +250,28 @@ BEGIN
   END IF;
 
   RAISE NOTICE 'notification-area, redefined: ok';
+END $$;
+
+-- The mask of an object lets read whoever has no row of the access list on it;
+-- the area is asked all the same.
+RESET SESSION AUTHORIZATION;
+SET SESSION AUTHORIZATION kernel;
+
+UPDATE db.aom SET mask = B'111100100' WHERE object IN (SELECT id FROM note_test.thing WHERE code IN ('one', 'plain'));
+
+RESET SESSION AUTHORIZATION;
+SET SESSION AUTHORIZATION daemon;
+
+DO $$
+DECLARE
+  vRoad text;
+BEGIN
+  FOREACH vRoad IN ARRAY ARRAY['since', 'get', 'list', 'mine', 'notify'] LOOP
+    ASSERT note_test.road(vRoad, 'no_right', 'one') = 'one plain', format('%s by the mask: "%s"', vRoad, note_test.road(vRoad, 'no_right', 'one'));
+    ASSERT note_test.road(vRoad, 'no_right', 'two') = 'plain', format('%s by the mask, another area: "%s"', vRoad, note_test.road(vRoad, 'no_right', 'two'));
+    ASSERT note_test.road(vRoad, 'denied', 'one') = '', format('%s, a denial and the mask', vRoad);
+  END LOOP;
+  RAISE NOTICE 'notification-area, by the mask: ok';
 END $$;
 
 -- Give the API row a field absent from the kernel row. The road compares

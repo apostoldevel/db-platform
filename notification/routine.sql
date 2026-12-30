@@ -1,50 +1,4 @@
 --------------------------------------------------------------------------------
--- Notification ----------------------------------------------------------------
---------------------------------------------------------------------------------
-
-/**
- * @brief Retrieve notifications since a given date, filtered by object-level access control and by area.
- * @param {timestamptz} pDateFrom - Start timestamp (inclusive)
- * @param {uuid} pUserId - User whose permissions are checked; defaults to current session user
- * @return {SETOF Notification} - Accessible notification rows
- * @note Of the objects pUserId may read: an object that is not a document, a
- *       document of the session's area tree (the rule of CheckObjectArea), or an
- *       object read is granted on to pUserId personally, not to a group. An
- *       administrator and the bot are not bound by the area. The area tree and
- *       that exemption are the session's, not those of pUserId.
- * @since 1.0.0
- */
-CREATE OR REPLACE FUNCTION Notification (
-  pDateFrom     timestamptz,
-  pUserId       uuid DEFAULT current_userid()
-) RETURNS       SETOF Notification
-AS $$
-  WITH access AS (
-    WITH member_group AS (
-        SELECT pUserId AS userid UNION SELECT userid FROM db.member_group WHERE member = pUserId
-    )
-    SELECT a.object, bit_or(a.allow) & ~bit_or(a.deny) AS mask,
-           bool_or(a.userid = pUserId AND a.allow & B'100' = B'100') AS own
-      FROM db.notification n INNER JOIN db.aou       a ON n.object = a.object
-                             INNER JOIN member_group m ON a.userid = m.userid
-     WHERE n.datetime >= pDateFrom
-     GROUP BY a.object
-  ), given AS (
-    SELECT a.object
-      FROM access a LEFT JOIN db.document d ON a.object = d.id
-     WHERE a.mask & B'100' = B'100'
-       AND ((SELECT IsAdminOrBot()) OR a.own OR d.id IS NULL OR d.area IN (SELECT id FROM DocumentAreaTreeId))
-  )
-  -- IS TRUE keeps the set a hashed subplan: joined, it is taken for a few rows
-  -- and read once for every notification.
-  SELECT n.* FROM Notification n
-   WHERE n.datetime >= pDateFrom
-     AND (n.object IN (SELECT object FROM given)) IS TRUE
-$$ LANGUAGE SQL STABLE
-   SECURITY DEFINER
-   SET search_path = kernel, pg_temp;
-
---------------------------------------------------------------------------------
 -- FUNCTION CheckNotificationArea ----------------------------------------------
 --------------------------------------------------------------------------------
 /**
@@ -54,7 +8,7 @@ $$ LANGUAGE SQL STABLE
  * @return {boolean} - true if the area does not keep the event from the user
  * @note The area is the session's, not that of pUserId. A configuration may
  *       redefine the function where users are given events by more than the area.
- * @see CheckObjectArea, FilterListener
+ * @see CheckObjectArea, CheckNotificationAccess
  * @since 1.2.74
  */
 CREATE OR REPLACE FUNCTION CheckNotificationArea (
@@ -66,6 +20,172 @@ BEGIN
   RETURN CheckObjectArea(pObject);
 END;
 $$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- FUNCTION CheckNotificationAccess --------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Whether a user is given the events of an object: one answer for the
+ *        live event of the publisher notify and for a read of the journal.
+ * @param {uuid} pObject - Object identifier
+ * @param {uuid} pUserId - User the event is for; defaults to current session user
+ * @return {boolean} - true if the user may read the object (CheckObjectAccess)
+ *                     and the area does not keep it from him: an administrator,
+ *                     the bot, a user read is granted to personally, or anyone
+ *                     CheckNotificationArea lets it through to
+ * @note The area is the session's, not that of pUserId. A configuration may
+ *       redefine the function; Notification() asks it only of the objects the
+ *       access list or the mask of the object lets the user read.
+ * @see CheckObjectAccess, CheckNotificationArea, FilterListener, Notification
+ * @since 1.2.76
+ */
+CREATE OR REPLACE FUNCTION CheckNotificationAccess (
+  pObject       uuid,
+  pUserId       uuid DEFAULT current_userid()
+) RETURNS       boolean
+AS $$
+BEGIN
+  IF CheckObjectAccess(pObject, B'100', pUserId) IS NOT TRUE THEN
+    RETURN false;
+  END IF;
+
+  RETURN IsAdminOrBot(pUserId) OR
+         EXISTS (SELECT FROM db.aou a WHERE a.object = pObject AND a.userid = pUserId AND a.allow & B'100' = B'100') OR
+         CheckNotificationArea(pObject, pUserId);
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- Notification ----------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Retrieve notifications since a given date: those whose live event the user would be given.
+ * @param {timestamptz} pDateFrom - Start timestamp (inclusive)
+ * @param {uuid} pUserId - User whose permissions are checked; defaults to current session user
+ * @return {SETOF Notification} - Accessible notification rows
+ * @note The objects are picked by the access list and the mask first, read as
+ *       sets; CheckNotificationAccess is asked once of each object picked, not
+ *       of each row. The area it asks about is the session's, not that of pUserId.
+ * @see CheckNotificationAccess
+ * @since 1.0.0
+ */
+CREATE OR REPLACE FUNCTION Notification (
+  pDateFrom     timestamptz,
+  pUserId       uuid DEFAULT current_userid()
+) RETURNS       SETOF Notification
+AS $$
+  WITH noted AS MATERIALIZED (
+    SELECT DISTINCT object FROM db.notification WHERE datetime >= pDateFrom
+  ), access AS (
+    WITH member_group AS (
+        SELECT pUserId AS userid UNION SELECT userid FROM db.member_group WHERE member = pUserId
+    )
+    SELECT a.object, bit_or(a.allow) & ~bit_or(a.deny) AS mask
+      FROM noted n INNER JOIN db.aou       a ON n.object = a.object
+                   INNER JOIN member_group m ON a.userid = m.userid
+     GROUP BY a.object
+  ), picked AS MATERIALIZED (
+    -- Materialized: the check below is not to be asked before the pick.
+    SELECT n.object
+      FROM noted n LEFT JOIN access a ON a.object = n.object
+     WHERE coalesce(a.mask, GetObjectMask(n.object, pUserId)) & B'100' = B'100'
+  ), given AS MATERIALIZED (
+    SELECT object FROM picked WHERE CheckNotificationAccess(object, pUserId)
+  )
+  -- IS TRUE keeps the set a hashed subplan: joined, it is taken for a few rows
+  -- and read once for every notification.
+  SELECT n.* FROM Notification n
+   WHERE n.datetime >= pDateFrom
+     AND (n.object IN (SELECT object FROM given)) IS TRUE
+$$ LANGUAGE SQL STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- FUNCTION NotificationObjects ------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief The objects a caller of the journal names: in the filter ("object": a
+ *        uuid or an array) or, when the filter names none, in the search (field
+ *        "object", compare EQL or IN).
+ * @param {jsonb} pSearch - The caller's search array
+ * @param {jsonb} pFilter - The caller's filter object
+ * @return {uuid[]} - Distinct objects; NULL when none is named
+ * @see NotificationReadBound, ObjectReadBound
+ * @since 1.2.76
+ */
+CREATE OR REPLACE FUNCTION NotificationObjects (
+  pSearch       jsonb,
+  pFilter       jsonb
+) RETURNS       uuid[]
+AS $$
+DECLARE
+  jObject       jsonb;
+BEGIN
+  jObject := pFilter->'object';
+
+  IF jsonb_typeof(jObject) = 'array' THEN
+    RETURN (SELECT array_agg(DISTINCT v::uuid) FROM jsonb_array_elements_text(jObject) v WHERE nullif(v, '') IS NOT NULL);
+  ELSIF jsonb_typeof(jObject) = 'string' THEN
+    RETURN (SELECT array_agg(v::uuid) FROM nullif(jObject #>> '{}', '') v WHERE v IS NOT NULL);
+  ELSIF jObject IS NULL AND jsonb_typeof(pSearch) = 'array' THEN
+    RETURN (
+      SELECT array_agg(DISTINCT x.v::uuid)
+        FROM jsonb_array_elements(pSearch) e,
+             LATERAL (SELECT e->>'value' AS v WHERE jsonb_typeof(e->'value') = 'string'
+                      UNION ALL
+                      SELECT jsonb_array_elements_text(e->'valarr') WHERE jsonb_typeof(e->'valarr') = 'array') x
+       WHERE jsonb_typeof(e) = 'object'
+         AND lower(e->>'field') = 'object'
+         AND upper(coalesce(e->>'compare', 'EQL')) IN ('EQL', 'IN')
+         AND nullif(x.v, '') IS NOT NULL
+    );
+  END IF;
+
+  RETURN null;
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- FUNCTION NotificationReadBound ----------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief The filter that bounds a list and a count of the notifications to the
+ *        objects the caller names and is given the events of.
+ * @param {jsonb} pSearch - The caller's search array
+ * @param {jsonb} pFilter - The caller's filter object
+ * @return {jsonb} - The caller's filter with "object" set to those objects;
+ *                   NULL when there is none: the caller returns no row itself
+ * @note ObjectReadBound for the notifications: the same bound with
+ *       CheckNotificationAccess for the condition, asked once of each object.
+ * @see NotificationObjects, CheckNotificationAccess, ObjectReadBound
+ * @since 1.2.76
+ */
+CREATE OR REPLACE FUNCTION NotificationReadBound (
+  pSearch       jsonb,
+  pFilter       jsonb
+) RETURNS       jsonb
+AS $$
+DECLARE
+  arObjects     uuid[];
+BEGIN
+  SELECT array_agg(o) INTO arObjects
+    FROM unnest(NotificationObjects(pSearch, pFilter)) o
+   WHERE CheckNotificationAccess(o);
+
+  IF arObjects IS NULL THEN
+    RETURN null;
+  END IF;
+
+  RETURN coalesce(pFilter, '{}'::jsonb) || jsonb_build_object('object', to_jsonb(arObjects));
+END;
+$$ LANGUAGE plpgsql STABLE
    SECURITY DEFINER
    SET search_path = kernel, pg_temp;
 
