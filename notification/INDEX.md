@@ -60,8 +60,11 @@ All FK columns have `ON DELETE CASCADE`.
 | `Notification(pDateFrom, pUserId)` | `SETOF Notification` | The rows since a moment whose live event the user would be given: the objects are picked by the aou mask `B'100'` with group membership expansion (without a row — by the mask of the object), then `CheckNotificationAccess` is asked once of each (1.2.76) |
 | `CheckNotificationAccess(pObject, pUserId)` | `boolean` | One answer for the live event of the publisher `notify` (`FilterListener`) and for every read of the journal: `CheckObjectAccess` for read, then an administrator, the bot, a personal grant or `CheckNotificationArea`; a configuration may redefine it (1.2.76) |
 | `NotificationObjects(pSearch, pFilter)` | `uuid[]` | The objects a caller names in the filter or in the search (1.2.76) |
-| `NotificationReadBound(pSearch, pFilter)` | `jsonb` | `ObjectReadBound` for the notifications: the caller's filter bound to the named objects `CheckNotificationAccess` lets through; NULL — none (1.2.76) |
+| `NotificationReadBound(pSearch, pFilter)` | `jsonb` | The caller's filter bound to the named objects `CheckNotificationAccess` lets through; NULL — none (1.2.76) |
 | `CheckNotificationArea(pObject, pUserId)` | `boolean` | Whether the area lets the events of an object through to a user, asked by `CheckNotificationAccess`: `CheckObjectArea` of the session; a configuration may redefine it (1.2.74) |
+
+As of 1.2.76, `api.list_notification` and `api.count_notification` call `NotificationReadBound` independently of `ObjectReadBound`.
+A configuration that denies access in `ObjectReadBound` must repeat that check in `NotificationReadBound` to apply the same restriction to notifications.
 
 ## Functions (api schema) — 8
 
