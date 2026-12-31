@@ -44,6 +44,8 @@ object (abstract)
 
 `DocumentAreaTree`, `DocumentAreaTreeId`, `AccessObject` (the set-based form of the generic read set, replacing the bootstrap form of `entity/object/view.sql`), `Document`, `CurrentDocument`, `AccessDocument`, `ObjectDocument`, and `FileAccess` — the read set of the `file` module's pair `FileObject` / `FileAccess`, defined here because its group clause reads `db.object_file`, `db.document` and `db.aou` (since 1.2.24; see `file/INDEX.md`).
 
+Since 1.2.79, each of `DocumentAreaTree` and `DocumentAreaTreeId` reads the current scope and area once per query. The initial and recursive steps share these values.
+
 ### Functions — 14
 
 CRUD: `CreateDocument`, `EditDocument`. Text: `NewDocumentText`, `EditDocumentText`. Getters: `GetDocumentDescription`, `GetDocumentArea`. Special: `ChangeDocumentArea` (recursive tree update).

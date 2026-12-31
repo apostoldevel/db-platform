@@ -494,7 +494,7 @@ GRANT EXECUTE ON FUNCTION api.list_session(jsonb, jsonb, integer, integer, jsonb
 
 CREATE OR REPLACE VIEW api.user
 AS
-  SELECT * FROM users WHERE scope = current_scope();
+  SELECT * FROM users WHERE scope = (SELECT current_scope());
 
 GRANT SELECT ON api.user TO administrator;
 

@@ -83,7 +83,7 @@ User management, authentication, authorization, sessions, and access control. Th
 | View | Source |
 |------|--------|
 | `api.session` | `Session` view; `administrator` only (not granted to `apibot`) |
-| `api.user` | `users` (current scope) |
+| `api.user` | `users` (current scope, evaluated once per query since 1.2.79) |
 | `api.users` | `users` (all scopes) |
 | `api.group` | `groups` |
 | `api.area_type` | `AreaType` |

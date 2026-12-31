@@ -4,14 +4,20 @@
 
 CREATE OR REPLACE VIEW DocumentAreaTree
 AS
-  WITH RECURSIVE area_tree(id, parent) AS (
-    SELECT id, parent FROM db.area WHERE type = '00000000-0000-4002-a001-000000000000'::uuid AND scope IS NOT DISTINCT FROM current_scope() AND id IS DISTINCT FROM current_area()
+  WITH RECURSIVE area_context AS MATERIALIZED (
+    SELECT current_scope() AS scope, current_area() AS area
+  ), area_tree(id, parent) AS (
+    SELECT id, parent FROM db.area
+     WHERE type = '00000000-0000-4002-a001-000000000000'::uuid
+       AND scope IS NOT DISTINCT FROM (SELECT scope FROM area_context)
+       AND id IS DISTINCT FROM (SELECT area FROM area_context)
      UNION
-    SELECT id, parent FROM db.area WHERE id IS NOT DISTINCT FROM current_area()
+    SELECT id, parent FROM db.area WHERE id IS NOT DISTINCT FROM (SELECT area FROM area_context)
      UNION
     SELECT a.id, a.parent
       FROM db.area a INNER JOIN area_tree t ON a.parent = t.id
-     WHERE a.type IS DISTINCT FROM '00000000-0000-4002-a001-000000000000'::uuid AND a.scope IS NOT DISTINCT FROM current_scope()
+     WHERE a.type IS DISTINCT FROM '00000000-0000-4002-a001-000000000000'::uuid
+       AND a.scope IS NOT DISTINCT FROM (SELECT scope FROM area_context)
   ) SELECT a.* FROM db.area a INNER JOIN area_tree t USING (id);
 
 GRANT SELECT ON DocumentAreaTree TO administrator;
@@ -22,14 +28,20 @@ GRANT SELECT ON DocumentAreaTree TO administrator;
 
 CREATE OR REPLACE VIEW DocumentAreaTreeId
 AS
-  WITH RECURSIVE area_tree(id, parent) AS (
-    SELECT id, parent FROM db.area WHERE type = '00000000-0000-4002-a001-000000000000'::uuid AND scope IS NOT DISTINCT FROM current_scope() AND id IS DISTINCT FROM current_area()
+  WITH RECURSIVE area_context AS MATERIALIZED (
+    SELECT current_scope() AS scope, current_area() AS area
+  ), area_tree(id, parent) AS (
+    SELECT id, parent FROM db.area
+     WHERE type = '00000000-0000-4002-a001-000000000000'::uuid
+       AND scope IS NOT DISTINCT FROM (SELECT scope FROM area_context)
+       AND id IS DISTINCT FROM (SELECT area FROM area_context)
      UNION
-    SELECT id, parent FROM db.area WHERE id IS NOT DISTINCT FROM current_area()
+    SELECT id, parent FROM db.area WHERE id IS NOT DISTINCT FROM (SELECT area FROM area_context)
      UNION
     SELECT a.id, a.parent
       FROM db.area a INNER JOIN area_tree t ON a.parent = t.id
-     WHERE a.type IS DISTINCT FROM '00000000-0000-4002-a001-000000000000'::uuid AND a.scope IS NOT DISTINCT FROM current_scope()
+     WHERE a.type IS DISTINCT FROM '00000000-0000-4002-a001-000000000000'::uuid
+       AND a.scope IS NOT DISTINCT FROM (SELECT scope FROM area_context)
   ) SELECT id FROM db.area INNER JOIN area_tree USING (id);
 
 GRANT SELECT ON DocumentAreaTreeId TO administrator;
