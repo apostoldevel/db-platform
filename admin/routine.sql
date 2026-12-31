@@ -6970,6 +6970,10 @@ $$ LANGUAGE plpgsql
  *        password not expired, host allowed. Raises the same errors SessionIn
  *        always raised; answers nothing on success.
  *
+ *        Locked means by an administrator (UserLock, status bit 1). The temporary
+ *        lock SignInFailed sets after failed sign-ins (lock_date ahead of now)
+ *        refuses the password only, in Login and api.su: an open session goes on.
+ *
  *        Split out of SessionIn so that a caller which skips the costly session
  *        key check (ValidSession runs crypt()) on a connection that already
  *        carries the user — daemon.observer, once per event — still refuses a
@@ -7004,16 +7008,10 @@ BEGIN
     PERFORM UserLockError();
   END IF;
 
-  -- lock_date is written with two opposite meanings and this reader must handle
-  -- the one it was not written for. UserLock stamps it with now() — "locked since"
-  -- — and also sets status bit 1, which the check just above already catches.
-  -- SignIn writes now() + interval after five failed attempts — "locked until" —
-  -- and sets no bit. Comparing <= now() therefore let a user through for exactly
-  -- as long as the lock was meant to hold, and then refused them for good once it
-  -- expired, since nothing clears the stamp unless they manage to sign in.
-  IF up.lock_date IS NOT NULL AND up.lock_date > now() THEN
-    PERFORM UserLockError();
-  END IF;
+  -- lock_date is not read here. UserLock stamps it with now() — "locked since" —
+  -- and sets status bit 1, which the check just above catches. SignInFailed writes
+  -- a time ahead — "no password until" — and sets no bit: that one is for Login
+  -- and api.su, which check a password.
 
   IF get_bit(up.status, 0) = 1 THEN
     PERFORM PasswordExpired();
@@ -7502,9 +7500,15 @@ $$ LANGUAGE plpgsql
  *        and the address block.
  *
  *        Account: input_error of the profile grows; from 5 failures the account
- *        is locked for 1 min, then 5, 25 min, 2 h, 10 h (capped). Read-only
- *        accounts and 'demo' are not locked: a public password must not let
- *        anyone lock it.
+ *        is locked for 1 min, from 10 for 5 min, then 25 min, 2 h, 10 h (from 25,
+ *        capped). The lock closes the sign-in by a password (Login) and /su, not
+ *        the open sessions of the account. An attempt the lock refused, its
+ *        password unchecked, leaves the counter and the lock as they are; one
+ *        that began before the last counted failure may have passed Login ahead
+ *        of the lock, and is counted. Read-only
+ *        accounts, 'demo' and the accounts the platform keeps for itself
+ *        (IsReservedUser: the built-in ones and those of OAuth 2.0 clients) are
+ *        neither counted nor locked; the address rule below applies to them.
  *
  *        Address: every failure from an address is logged (scope 'auth', event
  *        'failure', the address in text), the unknown login included. When the
@@ -7540,7 +7544,7 @@ $$ LANGUAGE plpgsql
  * @param {inet} pHost - Client IP address
  * @param {text} pMessage - The error message of the failure
  * @return {void}
- * @see SignIn, SignInUnblock, SignInHost
+ * @see SignIn, SignInUnblock, SignInHost, IsReservedUser
  * @since 1.2.63
  */
 CREATE OR REPLACE FUNCTION SignInFailed (
@@ -7559,6 +7563,8 @@ DECLARE
   nFailures     integer;
   nThreshold    integer;
   nEntry        integer;
+
+  dtLast        timestamptz;
 BEGIN
   INSERT INTO db.log (type, code, scope, username, event, text)
   VALUES ('E', 9001, 'auth', coalesce(pRoleName, session_user), 'error', coalesce(pMessage, 'Login failed.'));
@@ -7571,18 +7577,28 @@ BEGIN
   -- account, and two failures at the threshold, queue up on it.
   SELECT * INTO up FROM db.user WHERE type = 'U' AND lower(username) = lower(pRoleName) FOR NO KEY UPDATE;
 
-  IF FOUND AND NOT up.readonly AND pRoleName != 'demo' THEN
+  IF FOUND AND up.lock_date > now() THEN
+    SELECT max(input_error_last) INTO dtLast FROM db.profile WHERE userid = up.id;
+  END IF;
+
+  -- Under a lock, only an attempt that began before the last counted failure is
+  -- counted: attempts sent at once pass Login together and queue up on the row
+  -- above. So the time of a failure is the clock, not the start of its transaction.
+  IF up.id IS NOT NULL AND NOT up.readonly AND pRoleName != 'demo'
+     AND (up.lock_date IS NULL OR up.lock_date <= now() OR dtLast >= now())
+     AND NOT IsReservedUser(up.id) THEN
     UPDATE db.profile
        SET input_error = input_error + 1,
-           input_error_last = now(),
+           input_error_last = clock_timestamp(),
            input_error_all = input_error_all + 1
      WHERE userid = up.id;
 
     SELECT max(input_error) INTO nInputError FROM db.profile WHERE userid = up.id GROUP BY userid;
 
     IF FOUND AND nInputError >= 5 THEN
-      -- Exponential backoff: 1m, 5m, 25m, 2h, 10h (capped)
-      UPDATE db.user SET lock_date = Now() + least(INTERVAL '1 min' * power(5, (nInputError / 5) - 1), INTERVAL '10 hour') WHERE id = up.id;
+      -- Exponential backoff: 1m, 5m, 25m, 2h, 10h (capped). The exponent is capped
+      -- before the power: a large counter would leave the range of interval.
+      UPDATE db.user SET lock_date = Now() + least(INTERVAL '1 min' * power(5, least(nInputError / 5 - 1, 4)), INTERVAL '10 hour') WHERE id = up.id;
     END IF;
   END IF;
 
@@ -8006,11 +8022,8 @@ BEGIN
     PERFORM UserLockError();
   END IF;
 
-  -- See SessionIn: lock_date means "locked until" when SignIn writes it, and the
-  -- administrative lock is caught by the status bit above.
-  IF up.lock_date IS NOT NULL AND up.lock_date > now() THEN
-    PERFORM UserLockError();
-  END IF;
+  -- No password is checked here, so the temporary lock of failed sign-ins
+  -- (lock_date) does not apply; see CheckSessionUser.
 
   IF get_bit(up.status, 0) = 1 THEN
     PERFORM PasswordExpired();

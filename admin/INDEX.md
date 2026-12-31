@@ -163,6 +163,14 @@ system client's `db.user` / `db.profile` rows (`IsSystemContextLogin`), so syste
 contexts do not wait for one another there. A caller that relied on that wait to
 run one at a time has to lock what it reads.
 
+`SignInFailed` locks an account for a time after 5 failures (`db.user.lock_date` ahead
+of now). Since 1.2.77 only `Login` and `api.su` read this lock: open sessions
+(`SessionIn`, `CheckSessionUser`) and `GetSession` (sign-in through a provider or by a
+code) go on. An attempt the lock refused leaves the counter and the lock as they are; one
+that began before the last counted failure is counted. The accounts of `IsReservedUser`
+are not locked. A lock by an administrator
+(`UserLock`, status bit 1) closes all of them.
+
 ### Locale/Date Context (~10)
 
 `SetOperDate`, `GetOperDate`, `oper_date`, `SetSessionLocale`, `GetSessionLocale`, `locale_code`, `current_locale`, `SetDefaultLocale`, `GetDefaultLocale`, `SetLocale`, `GetProjectLocale`.

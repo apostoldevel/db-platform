@@ -197,10 +197,11 @@ $$ LANGUAGE plpgsql
  *
  *        The password checked is the one of the session's own user (suid), so
  *        a wrong one through the route /su counts as a failed sign-in of that
- *        user by the client address (SignInRouteFailed): five lock the account,
- *        and with it every session of the account. Like a sign-in, the route is
- *        refused while the account is locked or its client address is denied,
- *        before the password is checked: the attempts stop at the lock. The
+ *        user by the client address (SignInRouteFailed), which locks it as
+ *        SignInFailed describes.
+ *        Its open sessions go on, but like a sign-in, the route is refused while
+ *        the account is locked or its client address is denied, before the
+ *        password is checked: the attempts stop at the lock. The
  *        route runs only as a request of its own: inside a /run batch it is
  *        refused unrun. Direct calls of SubstituteUser count nothing.
  * @param {text} pUserName - User name to substitute

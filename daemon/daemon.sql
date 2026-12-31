@@ -1098,14 +1098,10 @@ BEGIN
   -- not the one the client asked for, which the system user may have no profile in.
   -- Checked before signing in, and this is not belt-and-braces.
   --
-  -- SignIn counts a failure against the user: input_error goes up, and at five it
-  -- writes lock_date up to ten hours ahead. The system user is the one messaging and
-  -- verification codes run as. So a secret rotated in oauth2.audience without
-  -- re-running CreateUser used to turn every request that got this far into a failed
-  -- login of that user, and five of them took the whole system's outbound mail down
-  -- for the rest of the working day — from a mismatch that hurts nothing else.
-  --
-  -- CheckPassword answers the same question and touches neither counter.
+  -- A secret rotated in oauth2.audience without re-running CreateUser makes SignIn
+  -- record a failed sign-in of the system user on every request that gets this far,
+  -- counted by the client address. CheckPassword answers the same question and
+  -- records nothing.
   IF NOT CheckPassword(vSystemId, vSystemSecret) THEN
     PERFORM WriteToEventLog('E', 5000, 'exception', 'error',
       format('The system OAuth 2.0 client "%s" cannot sign in: %s. The db.user password and the oauth2.audience secret have diverged; re-run CreateUser for that client.',

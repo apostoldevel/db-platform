@@ -1,7 +1,8 @@
 -- Run as kernel on a disposable initialized database with an internal browser client.
 -- Failed sign-ins: the account counter and lock on every road (SignIn as the token
 -- grant calls it, /sign/in, HTTP Basic, the password of /su), its reset by a
--- successful login, and the automatic block of an address by db.iptable.
+-- successful login, what the lock closes and what it does not, the accounts it
+-- does not apply to, and the automatic block of an address by db.iptable.
 -- One transaction: a daemon entry leaves its client host set (SetClientHost is
 -- transaction-local), so the test clears it after each one.
 \set ON_ERROR_STOP on
@@ -28,6 +29,11 @@ DECLARE
   su_batch_id uuid;
   su_batch_session text;
   batch jsonb;
+  client record;
+  context jsonb;
+  lock_id uuid;
+  lock_session text;
+  token text;
 BEGIN
   SELECT a.id INTO STRICT audience_id
     FROM oauth2.audience a JOIN oauth2.application p ON p.id = a.application
@@ -150,8 +156,8 @@ BEGIN
   ASSERT EXISTS (SELECT FROM db.iptable WHERE userid = readonly_id AND addr = '10.0.0.5'), 'C7 address outside the list blocked';
 
   -- C11. /api/v1/su: a wrong password of the session's own user is a failed sign-in of that user, recorded again
-  -- after the rollback of the route, and counted by the client address: the 5th locks the account, and the
-  -- locked account's session is refused from then on.
+  -- after the rollback of the route, and counted by the client address: the 5th locks the account, and /su
+  -- refuses even the right password from then on.
   su_id := CreateUser('signin_su', 'right-password', 'su probe', pPasswordChange => false);
   su_session := GetSession(su_id, CreateOAuth2(audience_id, ARRAY[scope_code], 'online', null, null),
                            'sign-in test', '127.0.0.1', true, false);
@@ -170,7 +176,7 @@ BEGIN
   SELECT r INTO answer FROM daemon.session_fetch(su_session, session_secret(su_session), 'POST', '/api/v1/su',
          '{"username":"signin_probe","password":"right-password"}', 'probe', '10.0.0.8') AS r;
   PERFORM set_config('daemon.client_host', '', true);
-  ASSERT answer->'error'->>'code' = '401', format('C11 the locked account''s session refused: %s', answer);
+  ASSERT answer->'error'->>'code' = '401', format('C11 /su of the locked account refused: %s', answer);
   ASSERT (SELECT userid FROM db.session WHERE code = su_session) = su_id, 'C11 nothing substituted while locked';
   -- the address threshold (8) counts /su failures with the others: three more from 10.0.0.8 deny the address
   FOR i IN 1..3 LOOP
@@ -226,6 +232,119 @@ BEGIN
   ASSERT (SELECT userid FROM db.session WHERE code = su_batch_session) = su_batch_id, 'C13 nothing substituted';
   ASSERT NOT EXISTS (SELECT FROM db.profile WHERE userid = su_batch_id AND input_error <> 0), 'C13 counter untouched';
   ASSERT NOT EXISTS (SELECT FROM db.log WHERE scope = 'auth' AND text = '10.0.0.11'), 'C13 no failure recorded';
+
+  -- C14. The account of an OAuth 2.0 client is neither counted nor locked, whatever its application or provider;
+  -- the failures are logged by the address. The system client goes on signing in.
+  n := 0;
+  FOR client IN SELECT u.id, a.code, a.secret FROM oauth2.audience a JOIN db.user u ON u.type = 'U' AND lower(u.username) = lower(a.code)
+  LOOP
+    n := n + 1;
+    FOR i IN 1..6 LOOP
+      ASSERT SignIn(CreateSystemOAuth2(), client.code, 'wrong', 'probe', ('10.1.0.' || n)::inet) IS NULL, 'C14 refused';
+    END LOOP;
+    ASSERT (SELECT lock_date FROM db.user WHERE id = client.id) IS NULL, format('C14 client %s not locked', n);
+    ASSERT NOT EXISTS (SELECT FROM db.profile WHERE userid = client.id AND input_error <> 0), format('C14 client %s not counted', n);
+    ASSERT (SELECT count(*) FROM db.log WHERE scope = 'auth' AND event = 'failure' AND text = '10.1.0.' || n) = 6,
+           format('C14 failures of client %s logged by the address', n);
+  END LOOP;
+  ASSERT n > 0, 'C14 there is a client';
+  context := EnterSystemContext('apibot', 'system', ARRAY[session_user::text]);
+  ASSERT current_username() = 'apibot', 'C14 the system context opens';
+  PERFORM LeaveSystemContext(context);
+
+  -- C15. An attempt begun after the last counted failure, the lock standing, leaves the counter and the lock as they
+  -- are; the address is counted as before. One begun before it is counted: it may have passed Login ahead of the lock.
+  lock_id := CreateUser('signin_lock', 'right-password', 'lock probe', pPasswordChange => false);
+  lock_session := GetSession(lock_id, CreateOAuth2(audience_id, ARRAY[scope_code], 'online', null, null),
+                             'sign-in test', '127.0.0.1', true, false);
+  FOR i IN 1..5 LOOP
+    PERFORM SignIn(CreateSystemOAuth2(), 'signin_lock', 'wrong', 'probe', '10.0.0.13');
+  END LOOP;
+  SELECT lock_date INTO locked FROM db.user WHERE id = lock_id;
+  ASSERT locked = now() + interval '1 minute', format('C15 the first lock is a minute: %s', locked - now());
+  -- one transaction has one now(): the counted failures are put behind it, as those of earlier requests are
+  UPDATE db.profile SET input_error_last = now() - interval '1 second' WHERE userid = lock_id;
+  FOR i IN 1..20 LOOP
+    PERFORM SignIn(CreateSystemOAuth2(), 'signin_lock', 'wrong', 'probe', ('10.2.0.' || (i + 1) / 2)::inet);
+  END LOOP;
+  ASSERT (SELECT lock_date FROM db.user WHERE id = lock_id) = locked, 'C15 the lock does not grow while it stands';
+  SELECT max(input_error) INTO n FROM db.profile WHERE userid = lock_id;
+  ASSERT n = 5, format('C15 the counter does not grow while the lock stands: %s', n);
+  SELECT count(*) INTO n FROM db.log WHERE scope = 'auth' AND event = 'failure' AND username = 'signin_lock' AND text LIKE '10.2.0.%';
+  ASSERT n = 20, format('C15 every failure logged by the address: %s', n);
+
+  UPDATE db.profile SET input_error_last = clock_timestamp() WHERE userid = lock_id;
+  FOR i IN 1..5 LOOP
+    PERFORM SignIn(CreateSystemOAuth2(), 'signin_lock', 'wrong', 'probe', '10.0.0.17');
+  END LOOP;
+  SELECT max(input_error) INTO n FROM db.profile WHERE userid = lock_id;
+  ASSERT n = 10, format('C15 attempts begun before the last counted failure are counted: %s', n);
+  ASSERT (SELECT lock_date FROM db.user WHERE id = lock_id) = now() + interval '5 minutes', 'C15 and the lock grows with them';
+  SELECT lock_date INTO locked FROM db.user WHERE id = lock_id;
+  UPDATE db.profile SET input_error_last = now() - interval '1 second' WHERE userid = lock_id;
+
+  -- C16. The temporary lock closes the sign-in by a password and /su, and nothing else.
+  ASSERT SignIn(CreateSystemOAuth2(), 'signin_lock', 'right-password', 'probe', '10.0.0.14') IS NULL, 'C16 sign-in by the password refused';
+  SELECT r INTO answer FROM daemon.authorized_fetch('signin_lock', 'right-password', 'GET', '/whoami', null, 'probe', '10.0.0.14') AS r;
+  PERFORM set_config('daemon.client_host', '', true);
+  ASSERT answer->'error'->>'code' = '401', format('C16 HTTP Basic refused: %s', answer);
+  SELECT r INTO answer FROM daemon.session_fetch(admin_session, session_secret(admin_session), 'POST', '/api/v1/sign/in',
+         '{"username":"signin_lock","password":"right-password"}', 'probe', '10.0.0.14') AS r;
+  PERFORM set_config('daemon.client_host', '', true);
+  ASSERT answer->'error'->>'code' = '401', format('C16 /sign/in refused: %s', answer);
+  SELECT r INTO answer FROM daemon.session_fetch(lock_session, session_secret(lock_session), 'GET', '/api/v1/whoami', null, 'probe', '10.0.0.14') AS r;
+  PERFORM set_config('daemon.client_host', '', true);
+  ASSERT answer->>'userid' = lock_id::text, format('C16 the open session goes on: %s', answer);
+  SELECT r INTO answer FROM daemon.session_fetch(lock_session, session_secret(lock_session), 'POST', '/api/v1/su',
+         '{"username":"signin_probe","password":"right-password"}', 'probe', '10.0.0.14') AS r;
+  PERFORM set_config('daemon.client_host', '', true);
+  ASSERT answer->'error'->>'code' = '401', format('C16 /su refused: %s', answer);
+  ASSERT (SELECT userid FROM db.session WHERE code = lock_session) = lock_id, 'C16 nothing substituted';
+  -- an event of an open socket: the first enters the session, the second finds the connection carrying it
+  FOR i IN 1..2 LOOP
+    PERFORM FROM daemon.observer('notify', lock_session, 'probe', '{"id":0}', 'probe', '10.0.0.14') AS r WHERE r->'error' IS NOT NULL;
+    ASSERT NOT FOUND, format('C16 event %s of an open socket passes', i);
+    PERFORM set_config('daemon.client_host', '', true);
+  END LOOP;
+  ASSERT GetSession(lock_id, CreateSystemOAuth2(), 'probe', '127.0.0.1', true, false) IS NOT NULL, 'C16 a session without a password opens';
+  -- a sign-in through an external provider, where the database has one
+  SELECT i.code AS iss, a.id, a.code, a.secret INTO client
+    FROM oauth2.audience a JOIN oauth2.provider p ON p.id = a.provider JOIN oauth2.issuer i ON i.provider = p.id
+   WHERE p.type = 'E' AND EXISTS (SELECT FROM oauth2.audience o WHERE o.provider = GetProvider('default') AND o.application = a.application)
+   ORDER BY a.id LIMIT 1;
+  IF FOUND THEN
+    INSERT INTO db.auth (userid, audience, code) VALUES (lock_id, client.id, 'signin-lock-probe');
+    token := sign(json_build_object('iss', client.iss, 'aud', client.code, 'sub', 'signin-lock-probe',
+                                    'exp', trunc(extract(epoch FROM now())) + 600), client.secret);
+    SELECT r INTO answer FROM daemon.login(token, 'probe', '10.0.0.14') AS r;
+    PERFORM set_config('daemon.client_host', '', true);
+    ASSERT answer->>'access_token' IS NOT NULL, format('C16 the sign-in through a provider passes: %s', answer);
+  ELSE
+    RAISE NOTICE 'C16 no external provider here: the sign-in through one is not checked';
+  END IF;
+  ASSERT (SELECT lock_date FROM db.user WHERE id = lock_id) = locked, 'C16 the lock stands as it was';
+
+  -- C17. A large counter keeps the longest lock.
+  FOREACH n IN ARRAY ARRAY[24, 89, 1000000] LOOP
+    UPDATE db.user SET lock_date = null WHERE id = lock_id;
+    UPDATE db.profile SET input_error = n WHERE userid = lock_id;
+    PERFORM SignIn(CreateSystemOAuth2(), 'signin_lock', 'wrong', 'probe', '10.0.0.15');
+    ASSERT (SELECT max(input_error) FROM db.profile WHERE userid = lock_id) = n + 1, format('C17 failure %s counted', n + 1);
+    ASSERT (SELECT lock_date FROM db.user WHERE id = lock_id) = now() + interval '10 hour', format('C17 failure %s locks for 10 hours', n + 1);
+  END LOOP;
+
+  -- C18. The lock of an administrator closes the open sessions as well.
+  PERFORM UserLock(lock_id);
+  SELECT r INTO answer FROM daemon.session_fetch(lock_session, session_secret(lock_session), 'GET', '/api/v1/whoami', null, 'probe', '10.0.0.16') AS r;
+  PERFORM set_config('daemon.client_host', '', true);
+  ASSERT answer->'error'->>'code' = '401', format('C18 the open session refused: %s', answer);
+  BEGIN
+    PERFORM GetSession(lock_id, CreateSystemOAuth2(), 'probe', '127.0.0.1', true, false);
+    ASSERT false, 'C18 a session without a password opened';
+  EXCEPTION WHEN raise_exception THEN
+    ASSERT SQLERRM LIKE '%ERR-401-002%', format('C18 GetSession refused by the lock: %s', SQLERRM);
+  END;
+  ASSERT SignIn(CreateSystemOAuth2(), 'signin_lock', 'right-password', 'probe', '10.0.0.16') IS NULL, 'C18 sign-in by the password refused';
 
   -- C10. A malformed client host does not turn the refusal into an error.
   PERFORM set_config('daemon.client_host', 'not-an-address', true);
