@@ -6848,6 +6848,12 @@ CREATE OR REPLACE FUNCTION UpdateSessionUserStats (
 RETURNS         void
 AS $$
 BEGIN
+  -- Session requests may later record a failed password. Take the same
+  -- writer lock first, keeping activity updates non-blocking.
+  IF NOT pg_try_advisory_xact_lock(hashtextextended(pUserId::text, 9002)) THEN
+    RETURN;
+  END IF;
+
   PERFORM FROM db.user
     WHERE id = pUserId AND (get_bit(status, 2) = 0 OR get_bit(status, 3) = 1)
       FOR NO KEY UPDATE SKIP LOCKED;
@@ -7261,9 +7267,7 @@ BEGIN
     PERFORM UserLockError();
   END IF;
 
-  IF up.lock_date IS NOT NULL AND up.lock_date >= now() THEN
-    PERFORM UserTempLockError(up.lock_date);
-  END IF;
+  PERFORM CheckSignInLock(up.id, pHost);
 
   IF get_bit(up.status, 0) = 1 THEN
     PERFORM PasswordExpired();
@@ -7273,11 +7277,17 @@ BEGIN
     PERFORM PasswordExpired();
   END IF;
 
-  IF NOT CheckIPTable(up.id, pHost) THEN
+  IF NOT CheckIPTable(up.id, pHost) OR
+     (pHost <<= '::ffff:0:0/96'::inet AND CheckIPTable(up.id, 'D', SignInHost(pHost))) THEN
     PERFORM LoginIPTableError(pHost);
   END IF;
 
   IF CheckPassword(pRoleName, pPassword) THEN
+
+    IF NOT IsSystemContextLogin(up.username) THEN
+      PERFORM pg_advisory_xact_lock(hashtextextended(up.id::text, 9002));
+      PERFORM FROM db.user WHERE id = up.id FOR NO KEY UPDATE;
+    END IF;
 
     PERFORM CheckSessionLimit(up.id);
 
@@ -7306,13 +7316,18 @@ BEGIN
     PERFORM SetNotificationMode(true);
 
     IF NOT IsSystemContextLogin(up.username) THEN
-      UPDATE db.user SET status = set_bit(set_bit(status, 3, 0), 2, 1), lock_date = null WHERE id = up.id;
+      UPDATE db.user SET status = set_bit(set_bit(status, 3, 0), 2, 1),
+             lock_date = CASE WHEN lock_date >= now() THEN lock_date END
+       WHERE id = up.id;
 
-      -- The failure counter and its time go to zero in every profile: SignInFailed
-      -- counts in all of them and locks by the largest.
+      -- A successful password clears only this network's history.
+      DELETE FROM db.signin_failure
+       WHERE userid = up.id AND network = SignInNetwork(SignInHost(pHost));
+
       UPDATE db.profile
-         SET input_error = 0,
-             input_error_last = null,
+         SET (input_error, input_error_last) =
+             (SELECT coalesce(sum(failures), 0), max(attempts[cardinality(attempts)])
+                FROM db.signin_failure WHERE userid = up.id),
              input_count = input_count + CASE WHEN scope = uScope THEN 1 ELSE 0 END,
              input_last = CASE WHEN scope = uScope THEN now() ELSE input_last END,
              lc_ip = CASE WHEN scope = uScope THEN pHost ELSE lc_ip END
@@ -7448,11 +7463,16 @@ BEGIN
     vHost := pHost;
   END IF;
 
-  IF vHost IS NULL OR host(vHost)::inet = UnspecifiedHost() THEN
+  vHost := host(vHost)::inet;
+  IF vHost <<= '::ffff:0:0/96'::inet THEN
+    vHost := '0.0.0.0'::inet + (vHost - '::ffff:0:0'::inet);
+  END IF;
+
+  IF vHost IS NULL OR vHost = UnspecifiedHost() THEN
     RETURN null;
   END IF;
 
-  RETURN host(vHost)::inet;
+  RETURN vHost;
 EXCEPTION
 WHEN invalid_text_representation THEN
   RETURN null;
@@ -7462,13 +7482,72 @@ $$ LANGUAGE plpgsql STABLE
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- SignInNetwork ---------------------------------------------------------------
+--------------------------------------------------------------------------------
+/** @brief Network of a normalized sign-in address. */
+CREATE OR REPLACE FUNCTION SignInNetwork(pHost inet) RETURNS cidr
+AS $$
+  SELECT network(set_masklen(pHost, CASE family(pHost) WHEN 4 THEN 32 ELSE 64 END));
+$$ LANGUAGE sql IMMUTABLE STRICT
+   SET search_path = kernel, pg_temp;
+
+/** @brief Whether the address is exempt from network and address limits. */
+CREATE OR REPLACE FUNCTION SignInWhitelisted(pHost inet) RETURNS boolean
+AS $$
+DECLARE
+  vNet text;
+BEGIN
+  FOREACH vNet IN ARRAY coalesce(string_to_array_trim(RegGetValueString('CURRENT_CONFIG', 'CONFIG\Security\SignIn', 'Whitelist', null), ','), '{}'::text[])
+  LOOP
+    CONTINUE WHEN NULLIF(vNet, '') IS NULL;
+
+    BEGIN
+      IF pHost <<= vNet::inet THEN
+        RETURN true;
+      END IF;
+    EXCEPTION
+    WHEN invalid_text_representation THEN
+      NULL;  -- a malformed entry is skipped; the others still apply
+    END;
+  END LOOP;
+  RETURN false;
+END;
+$$ LANGUAGE plpgsql STABLE STRICT
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+/** @brief Check temporary password locks for the account and the client's network. */
+CREATE OR REPLACE FUNCTION CheckSignInLock(pUserId uuid, pHost inet) RETURNS void
+AS $$
+DECLARE
+  dtLock timestamptz;
+  vHost inet := SignInHost(pHost);
+BEGIN
+  SELECT lock_date INTO dtLock FROM db.user WHERE id = pUserId;
+  IF dtLock >= now() THEN
+    PERFORM UserTempLockError(dtLock);
+  END IF;
+
+  IF vHost IS NOT NULL AND NOT SignInWhitelisted(vHost) THEN
+    SELECT locked_until INTO dtLock FROM db.signin_failure
+     WHERE userid = pUserId AND network = SignInNetwork(vHost);
+    IF dtLock >= now() THEN
+      PERFORM UserTempLockError(dtLock);
+    END IF;
+  END IF;
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- SignInMinutes ---------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
- * @brief A period of the sign-in address block from the registry
+ * @brief A sign-in window or lock duration from the registry
  *        (CONFIG\Security\SignIn), in minutes, held between 1 minute and
  *        one year.
- * @param {text} pName - Value name: WindowMinutes or BlockMinutes
+ * @param {text} pName - Registry value name
  * @param {integer} pDefault - Value when the registry has none
  * @return {interval}
  * @see SignInFailed, SignInUnblock
@@ -7553,16 +7632,9 @@ $$ LANGUAGE plpgsql
  * @brief Records a failed sign-in: the account counter and lock, the event log
  *        and the address block.
  *
- *        Account: input_error of the profile grows; from 5 failures the account
- *        is locked for 1 min, from 10 for 5 min, then 25 min, 2 h, 10 h (from 25,
- *        capped). The lock closes the sign-in by a password (Login) and /su, not
- *        the open sessions of the account. While it stands, only an attempt
- *        whose password was checked and did not match is counted
- *        (GetErrorReason answers 'wrong_password'). An attempt the lock
- *        refused leaves the counter and the lock as they are. Read-only
- *        accounts, 'demo' and the accounts the platform keeps for itself
- *        (IsReservedUser: the built-in ones and those of OAuth 2.0 clients) are
- *        neither counted nor locked; the address rule below applies to them.
+ *        Each checked wrong password counts toward the rolling account limit.
+ *        A known host also counts toward the network limit (IPv4 or IPv6 /64).
+ *        Read-only, demo and reserved accounts use only the address rule.
  *
  *        Address: every failure from an address is logged (scope 'auth', event
  *        'failure', the address in text), the unknown login included. When the
@@ -7576,13 +7648,14 @@ $$ LANGUAGE plpgsql
  *
  *        Settings, registry CONFIG\Security\SignIn (integer values):
  *          Failures      - threshold, failures from one address (default 20; 0 = off);
- *                          kept well above the account lock (5), so that a user
- *                          who mistypes the own password is locked as an account
- *                          and not as an address
+ *          NetworkFailures - failures per step (5), delays 1, 5, 25, 120 and 600 minutes
+ *          AccountFailures - account threshold (100)
+ *          AccountWindowMinutes - rolling window (60)
+ *          AccountBlockMinutes - account lock duration (60)
  *          WindowMinutes - window the failures are counted in (default 10)
  *          BlockMinutes  - how long the address stays denied (default 15)
  *        and the string value Whitelist: comma-separated addresses or networks
- *        in CIDR notation that are never blocked by address (a malformed entry
+ *        in CIDR notation that are never blocked by network or address (a malformed entry
  *        is skipped, the others apply).
  *
  *        The failure of the system client of a system context is only logged.
@@ -7613,9 +7686,10 @@ DECLARE
   up            db.user%rowtype;
 
   vHost         inet;
-  vNet          text;
-
-  nInputError   integer;
+  vNetwork      cidr;
+  vKey          constant text := 'CONFIG\Security\SignIn';
+  nStep         integer;
+  dtSince       timestamptz;
   nFailures     integer;
   nThreshold    integer;
   nEntry        integer;
@@ -7627,31 +7701,51 @@ BEGIN
     RETURN;
   END IF;
 
-  -- The user row first, as Login takes it: a failure and a success of one
-  -- account, and two failures at the threshold, queue up on it.
-  SELECT * INTO up FROM db.user WHERE type = 'U' AND lower(username) = lower(pRoleName) FOR NO KEY UPDATE;
+  vHost := SignInHost(pHost);
+  vNetwork := SignInNetwork(vHost);
 
-  -- Under a lock, only a password that was checked and did not match is counted.
-  -- Whether it was is what the check itself says (Login, SubstituteUser).
-  IF FOUND AND NOT up.readonly AND pRoleName != 'demo'
-     AND (up.lock_date IS NULL OR up.lock_date <= now() OR GetErrorReason() IS NOT DISTINCT FROM 'wrong_password')
-     AND NOT IsReservedUser(up.id) THEN
+  -- Queue writers before requesting the row lock. A request can roll back its
+  -- first write and re-enter here while other connections wait for that row.
+  SELECT * INTO up FROM db.user WHERE type = 'U' AND lower(username) = lower(pRoleName);
+  IF FOUND THEN
+    PERFORM pg_advisory_xact_lock(hashtextextended(up.id::text, 9002));
+    SELECT * INTO up FROM db.user WHERE id = up.id FOR NO KEY UPDATE;
+  END IF;
+
+  IF up.id IS NOT NULL AND NOT up.readonly AND lower(up.username) <> 'demo'
+     AND GetErrorReason() = 'wrong_password' AND NOT IsReservedUser(up.id) THEN
+    nStep := greatest(1, coalesce(RegGetValueInteger('CURRENT_CONFIG', vKey, 'NetworkFailures', null), 5));
+    dtSince := now() - SignInMinutes('AccountWindowMinutes', 60);
+
+    INSERT INTO db.signin_failure AS f (userid, network, failures, attempts)
+    VALUES (up.id, vNetwork, 1, ARRAY[now()])
+    ON CONFLICT (userid, (coalesce(network, '0.0.0.0/0'::cidr))) DO UPDATE
+       SET failures = f.failures + 1,
+           attempts = ARRAY(SELECT t FROM unnest(f.attempts) t WHERE t > dtSince) || ARRAY[now()]
+    RETURNING failures INTO nFailures;
+
+    IF vNetwork IS NOT NULL AND nFailures >= nStep AND NOT SignInWhitelisted(vHost) THEN
+      UPDATE db.signin_failure
+         SET locked_until = greatest(locked_until, now() + make_interval(
+               mins => (ARRAY[1,5,25,120,600])[least(nFailures / nStep, 5)]))
+       WHERE userid = up.id AND network = vNetwork;
+    END IF;
+
     UPDATE db.profile
        SET input_error = input_error + 1,
            input_error_last = now(),
            input_error_all = input_error_all + 1
      WHERE userid = up.id;
 
-    SELECT max(input_error) INTO nInputError FROM db.profile WHERE userid = up.id GROUP BY userid;
-
-    IF FOUND AND nInputError >= 5 THEN
-      -- Exponential backoff: 1m, 5m, 25m, 2h, 10h (capped). The exponent is capped
-      -- before the power: a large counter would leave the range of interval.
-      UPDATE db.user SET lock_date = Now() + least(INTERVAL '1 min' * power(5, least(nInputError / 5 - 1, 4)), INTERVAL '10 hour') WHERE id = up.id;
+    nThreshold := greatest(1, coalesce(RegGetValueInteger('CURRENT_CONFIG', vKey, 'AccountFailures', null), 100));
+    SELECT count(*) INTO nFailures
+      FROM db.signin_failure f CROSS JOIN LATERAL unnest(f.attempts) t
+     WHERE f.userid = up.id AND t > dtSince;
+    IF nFailures >= nThreshold THEN
+      UPDATE db.user SET lock_date = greatest(lock_date, now() + SignInMinutes('AccountBlockMinutes', 60))
+       WHERE id = up.id;
     END IF;
   END IF;
-
-  vHost := SignInHost(pHost);
 
   IF vHost IS NULL THEN
     RETURN;
@@ -7662,23 +7756,9 @@ BEGIN
 
   nThreshold := coalesce(RegGetValueInteger('CURRENT_CONFIG', 'CONFIG\Security\SignIn', 'Failures', null), 20);
 
-  IF nThreshold <= 0 OR up.id IS NULL THEN
+  IF nThreshold <= 0 OR up.id IS NULL OR SignInWhitelisted(vHost) THEN
     RETURN;
   END IF;
-
-  FOREACH vNet IN ARRAY coalesce(string_to_array_trim(RegGetValueString('CURRENT_CONFIG', 'CONFIG\Security\SignIn', 'Whitelist', null), ','), '{}'::text[])
-  LOOP
-    CONTINUE WHEN NULLIF(vNet, '') IS NULL;
-
-    BEGIN
-      IF vHost <<= vNet::inet THEN
-        RETURN;
-      END IF;
-    EXCEPTION
-    WHEN invalid_text_representation THEN
-      NULL;  -- a malformed entry is skipped; the others still apply
-    END;
-  END LOOP;
 
   SELECT count(*) INTO nFailures
     FROM db.log

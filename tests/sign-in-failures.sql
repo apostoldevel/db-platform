@@ -1,5 +1,5 @@
 -- Run as kernel on a disposable initialized database with an internal browser client.
--- Failed sign-ins: the account counter and lock on every road (SignIn as the token
+-- Failed sign-ins: the network counter and lock on every road (SignIn as the token
 -- grant calls it, /sign/in, HTTP Basic, the password of /su), its reset by a
 -- successful login, what the lock closes and what it does not, the accounts it
 -- does not apply to, and the automatic block of an address by db.iptable.
@@ -57,7 +57,7 @@ BEGIN
   ASSERT n = 3, format('C1 Basic failures counted: %s', n);
   PERFORM set_config('daemon.client_host', '', true);
 
-  -- C2. /api/v1/sign/in through a session request: counted as well; the 5th failure locks the account.
+  -- C2. /api/v1/sign/in through a session request: counted as well; the 5th failure locks the network.
   FOR i IN 1..2 LOOP
     SELECT r INTO answer FROM daemon.session_fetch(admin_session, session_secret(admin_session), 'POST', '/api/v1/sign/in',
            '{"username":"signin_probe","password":"wrong","host":"203.0.113.7"}', 'probe', '10.0.0.1') AS r;
@@ -65,8 +65,8 @@ BEGIN
   END LOOP;
   SELECT max(input_error) INTO n FROM db.profile WHERE userid = user_id;
   ASSERT n = 5, format('C2 /sign/in failures counted: %s', n);
-  SELECT lock_date INTO locked FROM db.user WHERE id = user_id;
-  ASSERT locked > now(), 'C2 account locked after 5 failures';
+  SELECT locked_until INTO locked FROM db.signin_failure WHERE userid = user_id;
+  ASSERT locked > now(), 'C2 network locked after 5 failures';
   ASSERT NOT EXISTS (SELECT FROM db.iptable WHERE userid = user_id), 'C2 below the address threshold: no deny entry';
   -- the address is the transport's, not the one the request body names
   ASSERT NOT EXISTS (SELECT FROM db.log WHERE scope = 'auth' AND event = 'failure' AND text = '203.0.113.7'), 'C2 body host ignored';
@@ -74,11 +74,11 @@ BEGIN
   PERFORM set_config('daemon.client_host', '', true);
 
   -- C3. An expired lock does not stand in the way; a successful login resets the counter and its time.
-  UPDATE db.user SET lock_date = now() - interval '1 second' WHERE id = user_id;
-  ASSERT SignIn(CreateSystemOAuth2(), 'signin_probe', 'right-password', 'probe', '10.0.0.2') IS NOT NULL, 'C3 login after the lock expired';
+  UPDATE db.signin_failure SET locked_until = now() - interval '1 second' WHERE userid = user_id;
+  ASSERT SignIn(CreateSystemOAuth2(), 'signin_probe', 'right-password', 'probe', '10.0.0.1') IS NOT NULL, 'C3 login after the lock expired';
   ASSERT NOT EXISTS (SELECT FROM db.profile WHERE userid = user_id AND (input_error <> 0 OR input_error_last IS NOT NULL)),
          'C3 counter and its time reset in every profile';
-  ASSERT (SELECT lock_date FROM db.user WHERE id = user_id) IS NULL, 'C3 lock date cleared';
+  ASSERT (SELECT locked_until FROM db.signin_failure WHERE userid = user_id) IS NULL, 'C3 lock date cleared';
 
   -- C4. A read-only account is not locked; the address is, at the threshold (8 failures from 10.0.0.1).
   FOR i IN 1..3 LOOP
@@ -156,7 +156,7 @@ BEGIN
   ASSERT EXISTS (SELECT FROM db.iptable WHERE userid = readonly_id AND addr = '10.0.0.5'), 'C7 address outside the list blocked';
 
   -- C11. /api/v1/su: a wrong password of the session's own user is a failed sign-in of that user, recorded again
-  -- after the rollback of the route, and counted by the client address: the 5th locks the account, and /su
+  -- after the rollback of the route, and counted by the client address: the 5th locks the network, and /su
   -- refuses even the right password from then on.
   su_id := CreateUser('signin_su', 'right-password', 'su probe', pPasswordChange => false);
   su_session := GetSession(su_id, CreateOAuth2(audience_id, ARRAY[scope_code], 'online', null, null),
@@ -169,14 +169,14 @@ BEGIN
   END LOOP;
   SELECT max(input_error) INTO n FROM db.profile WHERE userid = su_id;
   ASSERT n = 5, format('C11 /su failures counted: %s', n);
-  ASSERT (SELECT lock_date FROM db.user WHERE id = su_id) > now(), 'C11 account locked after 5 failures';
+  ASSERT (SELECT locked_until FROM db.signin_failure WHERE userid = su_id) > now(), 'C11 network locked after 5 failures';
   SELECT count(*) INTO n FROM db.log WHERE scope = 'auth' AND event = 'failure' AND username = 'signin_su' AND text = '10.0.0.8';
   ASSERT n = 5, format('C11 /su failures counted by the client address: %s', n);
   ASSERT (SELECT userid FROM db.session WHERE code = su_session) = su_id, 'C11 the session keeps its user';
   SELECT r INTO answer FROM daemon.session_fetch(su_session, session_secret(su_session), 'POST', '/api/v1/su',
          '{"username":"signin_probe","password":"right-password"}', 'probe', '10.0.0.8') AS r;
   PERFORM set_config('daemon.client_host', '', true);
-  ASSERT answer->'error'->>'code' = '401', format('C11 /su of the locked account refused: %s', answer);
+  ASSERT answer->'error'->>'code' = '401', format('C11 /su from the locked network refused: %s', answer);
   ASSERT (SELECT userid FROM db.session WHERE code = su_session) = su_id, 'C11 nothing substituted while locked';
   -- the address threshold (8) counts /su failures with the others: three more from 10.0.0.8 deny the address
   FOR i IN 1..3 LOOP
@@ -259,62 +259,62 @@ BEGIN
   lock_session := GetSession(lock_id, CreateOAuth2(audience_id, ARRAY[scope_code], 'online', null, null),
                              'sign-in test', '127.0.0.1', true, false);
   FOR i IN 1..5 LOOP
-    PERFORM SignIn(CreateSystemOAuth2(), 'signin_lock', 'wrong', 'probe', '10.0.0.13');
+    PERFORM SignIn(CreateSystemOAuth2(), 'signin_lock', 'wrong', 'probe', '2001:db8:2::13');
   END LOOP;
-  SELECT lock_date INTO locked FROM db.user WHERE id = lock_id;
+  SELECT locked_until INTO locked FROM db.signin_failure WHERE userid = lock_id;
   ASSERT locked = now() + interval '1 minute', format('C15 the first lock is a minute: %s', locked - now());
   ASSERT GetErrorReason() = 'wrong_password', 'C15 the reason of a checked password';
   FOR i IN 1..18 LOOP
-    PERFORM SignIn(CreateSystemOAuth2(), 'signin_lock', 'wrong', 'probe', ('10.2.0.' || (i + 1) / 2)::inet);
+    PERFORM SignIn(CreateSystemOAuth2(), 'signin_lock', 'wrong', 'probe', ('2001:db8:2::' || (i + 1) / 2)::inet);
     ASSERT GetErrorReason() IS NULL, 'C15 no reason: the password was not checked';
   END LOOP;
   -- an empty password is refused before the lock is read, and is not checked either
-  ASSERT SignIn(CreateSystemOAuth2(), 'signin_lock', '', 'probe', '10.0.0.17') IS NULL AND GetErrorReason() IS NULL, 'C15 empty password';
+  ASSERT SignIn(CreateSystemOAuth2(), 'signin_lock', '', 'probe', '2001:db8:2::17') IS NULL AND GetErrorReason() IS NULL, 'C15 empty password';
   -- the roads that record the failure again; a reason left by an earlier request does not count it
   PERFORM SetErrorReason('wrong_password');
-  SELECT r INTO answer FROM daemon.authorized_fetch('signin_lock', 'wrong', 'GET', '/whoami', null, 'probe', '10.2.0.10') AS r;
+  SELECT r INTO answer FROM daemon.authorized_fetch('signin_lock', 'wrong', 'GET', '/whoami', null, 'probe', '2001:db8:2::10') AS r;
   PERFORM set_config('daemon.client_host', '', true);
   ASSERT answer->'error'->>'code' = '401', format('C15 HTTP Basic refused: %s', answer);
   PERFORM SetErrorReason('wrong_password');
   SELECT r INTO answer FROM daemon.session_fetch(admin_session, session_secret(admin_session), 'POST', '/api/v1/sign/in',
-         '{"username":"signin_lock","password":"wrong"}', 'probe', '10.2.0.10') AS r;
+         '{"username":"signin_lock","password":"wrong"}', 'probe', '2001:db8:2::10') AS r;
   PERFORM set_config('daemon.client_host', '', true);
   ASSERT answer->'error'->>'code' = '401', format('C15 /sign/in refused: %s', answer);
-  ASSERT (SELECT lock_date FROM db.user WHERE id = lock_id) = locked, 'C15 the lock does not grow while it stands';
+  ASSERT (SELECT locked_until FROM db.signin_failure WHERE userid = lock_id) = locked, 'C15 the lock does not grow while it stands';
   SELECT max(input_error) INTO n FROM db.profile WHERE userid = lock_id;
   ASSERT n = 5, format('C15 the counter does not grow while the lock stands: %s', n);
-  SELECT count(*) INTO n FROM db.log WHERE scope = 'auth' AND event = 'failure' AND username = 'signin_lock' AND text LIKE '10.2.0.%';
+  SELECT count(*) INTO n FROM db.log WHERE scope = 'auth' AND event = 'failure' AND username = 'signin_lock' AND text LIKE '2001:db8:2::%' AND text <> '2001:db8:2::13' AND text <> '2001:db8:2::17';
   ASSERT n = 20, format('C15 every failure logged by the address: %s', n);
 
   FOR i IN 1..5 LOOP
     PERFORM SetErrorReason('wrong_password');
-    PERFORM SignInFailed('signin_lock', '10.0.0.17', 'checked before the lock was set');
+    PERFORM SignInFailed('signin_lock', '2001:db8:2::17', 'checked before the lock was set');
   END LOOP;
   SELECT max(input_error) INTO n FROM db.profile WHERE userid = lock_id;
   ASSERT n = 10, format('C15 checked passwords are counted under the lock: %s', n);
-  ASSERT (SELECT lock_date FROM db.user WHERE id = lock_id) = now() + interval '5 minutes', 'C15 and the lock grows with them';
-  SELECT lock_date INTO locked FROM db.user WHERE id = lock_id;
+  ASSERT (SELECT locked_until FROM db.signin_failure WHERE userid = lock_id) = now() + interval '5 minutes', 'C15 and the lock grows with them';
+  SELECT locked_until INTO locked FROM db.signin_failure WHERE userid = lock_id;
 
   -- C16. The temporary lock closes the sign-in by a password and /su, and nothing else.
-  ASSERT SignIn(CreateSystemOAuth2(), 'signin_lock', 'right-password', 'probe', '10.0.0.14') IS NULL, 'C16 sign-in by the password refused';
-  SELECT r INTO answer FROM daemon.authorized_fetch('signin_lock', 'right-password', 'GET', '/whoami', null, 'probe', '10.0.0.14') AS r;
+  ASSERT SignIn(CreateSystemOAuth2(), 'signin_lock', 'right-password', 'probe', '2001:db8:2::14') IS NULL, 'C16 sign-in by the password refused';
+  SELECT r INTO answer FROM daemon.authorized_fetch('signin_lock', 'right-password', 'GET', '/whoami', null, 'probe', '2001:db8:2::14') AS r;
   PERFORM set_config('daemon.client_host', '', true);
   ASSERT answer->'error'->>'code' = '401', format('C16 HTTP Basic refused: %s', answer);
   SELECT r INTO answer FROM daemon.session_fetch(admin_session, session_secret(admin_session), 'POST', '/api/v1/sign/in',
-         '{"username":"signin_lock","password":"right-password"}', 'probe', '10.0.0.14') AS r;
+         '{"username":"signin_lock","password":"right-password"}', 'probe', '2001:db8:2::14') AS r;
   PERFORM set_config('daemon.client_host', '', true);
   ASSERT answer->'error'->>'code' = '401', format('C16 /sign/in refused: %s', answer);
-  SELECT r INTO answer FROM daemon.session_fetch(lock_session, session_secret(lock_session), 'GET', '/api/v1/whoami', null, 'probe', '10.0.0.14') AS r;
+  SELECT r INTO answer FROM daemon.session_fetch(lock_session, session_secret(lock_session), 'GET', '/api/v1/whoami', null, 'probe', '2001:db8:2::14') AS r;
   PERFORM set_config('daemon.client_host', '', true);
   ASSERT answer->>'userid' = lock_id::text, format('C16 the open session goes on: %s', answer);
   SELECT r INTO answer FROM daemon.session_fetch(lock_session, session_secret(lock_session), 'POST', '/api/v1/su',
-         '{"username":"signin_probe","password":"right-password"}', 'probe', '10.0.0.14') AS r;
+         '{"username":"signin_probe","password":"right-password"}', 'probe', '2001:db8:2::14') AS r;
   PERFORM set_config('daemon.client_host', '', true);
   ASSERT answer->'error'->>'code' = '401', format('C16 /su refused: %s', answer);
   ASSERT (SELECT userid FROM db.session WHERE code = lock_session) = lock_id, 'C16 nothing substituted';
   -- an event of an open socket: the first enters the session, the second finds the connection carrying it
   FOR i IN 1..2 LOOP
-    PERFORM FROM daemon.observer('notify', lock_session, 'probe', '{"id":0}', 'probe', '10.0.0.14') AS r WHERE r->'error' IS NOT NULL;
+    PERFORM FROM daemon.observer('notify', lock_session, 'probe', '{"id":0}', 'probe', '2001:db8:2::14') AS r WHERE r->'error' IS NOT NULL;
     ASSERT NOT FOUND, format('C16 event %s of an open socket passes', i);
     PERFORM set_config('daemon.client_host', '', true);
   END LOOP;
@@ -328,21 +328,21 @@ BEGIN
     INSERT INTO db.auth (userid, audience, code) VALUES (lock_id, client.id, 'signin-lock-probe');
     token := sign(json_build_object('iss', client.iss, 'aud', client.code, 'sub', 'signin-lock-probe',
                                     'exp', trunc(extract(epoch FROM now())) + 600), client.secret);
-    SELECT r INTO answer FROM daemon.login(token, 'probe', '10.0.0.14') AS r;
+    SELECT r INTO answer FROM daemon.login(token, 'probe', '2001:db8:2::14') AS r;
     PERFORM set_config('daemon.client_host', '', true);
     ASSERT answer->>'access_token' IS NOT NULL, format('C16 the sign-in through a provider passes: %s', answer);
   ELSE
     RAISE NOTICE 'C16 no external provider here: the sign-in through one is not checked';
   END IF;
-  ASSERT (SELECT lock_date FROM db.user WHERE id = lock_id) = locked, 'C16 the lock stands as it was';
+  ASSERT (SELECT locked_until FROM db.signin_failure WHERE userid = lock_id) = locked, 'C16 the lock stands as it was';
 
   -- C17. A large counter keeps the longest lock.
   FOREACH n IN ARRAY ARRAY[24, 89, 1000000] LOOP
-    UPDATE db.user SET lock_date = null WHERE id = lock_id;
+    UPDATE db.signin_failure SET locked_until = null, failures = n WHERE userid = lock_id;
     UPDATE db.profile SET input_error = n WHERE userid = lock_id;
-    PERFORM SignIn(CreateSystemOAuth2(), 'signin_lock', 'wrong', 'probe', '10.0.0.15');
+    PERFORM SignIn(CreateSystemOAuth2(), 'signin_lock', 'wrong', 'probe', '2001:db8:2::15');
     ASSERT (SELECT max(input_error) FROM db.profile WHERE userid = lock_id) = n + 1, format('C17 failure %s counted', n + 1);
-    ASSERT (SELECT lock_date FROM db.user WHERE id = lock_id) = now() + interval '10 hour', format('C17 failure %s locks for 10 hours', n + 1);
+    ASSERT (SELECT locked_until FROM db.signin_failure WHERE userid = lock_id) = now() + interval '10 hour', format('C17 failure %s locks for 10 hours', n + 1);
   END LOOP;
 
   -- C18. The lock of an administrator closes the open sessions as well.

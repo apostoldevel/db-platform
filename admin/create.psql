@@ -1,5 +1,6 @@
 \echo [M] call table.sql
 \ir table.sql
+\ir sign-in.sql
 
 \echo [M] call view.sql
 \ir view.sql

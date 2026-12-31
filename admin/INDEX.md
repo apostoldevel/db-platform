@@ -2,7 +2,7 @@
 
 > Platform module #4 | Loaded by `create.psql` line 4
 
-User management, authentication, authorization, sessions, and access control. The largest platform module by API surface: 159 kernel functions, 78 api functions, 13 api views, 64 REST routes. Manages the full lifecycle from login through session creation, token management, and ACL enforcement.
+User management, authentication, authorization, sessions, and access control. The largest platform module by API surface: 225 kernel routines, 78 api functions, 13 api views, 64 REST routes. Manages the full lifecycle from login through session creation, token management, and ACL enforcement.
 
 ## Dependencies
 
@@ -14,8 +14,8 @@ User management, authentication, authorization, sessions, and access control. Th
 
 | Schema | Usage |
 |--------|-------|
-| `db` | 15 tables (scope, area, user, profile, session, token, acl, etc.) |
-| `kernel` | 14 views, 159 functions |
+| `db` | 22 tables (scope, area, user, profile, session, token, acl, etc.) |
+| `kernel` | 14 views, 225 routines |
 | `api` | 13 views, 78 functions |
 | `rest` | `rest.admin` dispatcher (64 routes) |
 
@@ -29,6 +29,7 @@ User management, authentication, authorization, sessions, and access control. Th
 | `db.area` | Document visibility areas (tree) | `id uuid PK`, `parent uuid FK(self)`, `type uuid FK`, `scope uuid FK`, `code text`, `level int`, `sequence int` |
 | `db.interface` | UI workplaces | `id uuid PK`, `code text`, `name text` |
 | `db.user` | Users and groups | `id uuid PK`, `type char` (G/U), `username text UNIQUE(type)`, `secret bytea`, `hash text`, `status bit(4)`, `email text`, `phone text` |
+| `db.signin_failure` | Password failures by account and network | `userid`, `network cidr`, `failures`, `locked_until`, `attempts timestamptz[]` |
 | `db.profile` | User profile per scope | PK(`userid`,`scope`), `family_name`, `given_name`, `patronymic_name`, `locale uuid FK`, `area uuid FK`, `interface uuid FK`, `state bit(3)`, `session_limit int`, `email_verified bool`, `phone_verified bool` |
 | `db.member_group` | Group membership | PK(`userid`, `member`) |
 | `db.member_area` | Area membership | PK(`area`, `member`) |
@@ -96,7 +97,7 @@ User management, authentication, authorization, sessions, and access control. Th
 | `api.event_log` | `EventLog` (from log module) |
 | `api.log` | `ApiLog` (from api module) |
 
-## Functions (kernel schema) — 162 total
+## Functions (kernel schema) — 225 in routine.sql
 
 ### Scope & Context (~12)
 
@@ -120,7 +121,7 @@ User management, authentication, authorization, sessions, and access control. Th
 
 ### Authentication & Login (~10)
 
-`Login`, `SignIn`, `SignInFailed`, `SignInUnblock`, `SignInRouteFailed`, `SignInHost`, `SignInMinutes`, `ApiRoute`, `Authenticate`, `Authorize`, `GetSession`, `CheckPassword` (2 overloads), `SetPassword`, `ChangePassword`, `CreateAuth`; `AuthenticateError` and `LoginError` with a reason carried in `DETAIL`.
+`Login`, `SignIn`, `SignInFailed`, `CheckSignInLock`, `SignInNetwork`, `SignInWhitelisted`, `SignInUnblock`, `SignInRouteFailed`, `SignInHost`, `SignInMinutes`, `ApiRoute`, `Authenticate`, `Authorize`, `GetSession`, `CheckPassword` (2 overloads), `SetPassword`, `ChangePassword`, `CreateAuth`; `AuthenticateError` and `LoginError` with a reason carried in `DETAIL`.
 
 ### Session Management (~10)
 
@@ -163,14 +164,24 @@ system client's `db.user` / `db.profile` rows (`IsSystemContextLogin`), so syste
 contexts do not wait for one another there. A caller that relied on that wait to
 run one at a time has to lock what it reads.
 
-`SignInFailed` locks an account for a time after 5 failures (`db.user.lock_date` ahead
-of now). Since 1.2.77 only `Login` and `api.su` read this lock: open sessions
-(`SessionIn`, `CheckSessionUser`) and `GetSession` (sign-in through a provider or by a
-code) go on. While it stands, only an attempt whose password was checked and did
-not match is counted (`GetErrorReason` answers `wrong_password`); an attempt the lock
-refused leaves the counter and the lock as they are. The accounts of `IsReservedUser`
-are not locked. A lock by an administrator
-(`UserLock`, status bit 1) closes all of them.
+`Login` and `api.su` call `CheckSignInLock(userid, host)` before checking a password.
+`SignInFailed` counts each checked mismatch once. A successful login clears only
+its network (IPv4 address including mapped IPv4, IPv6 /64). Missing hosts count
+only toward the account total. Open sessions and provider sign-in continue under
+temporary locks. An administrator lock (status bit 1) still closes them.
+
+Registry `CONFIG\Security\SignIn` defaults (1.2.80):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| NetworkFailures | 5 | Failures per step of 1, 5, 25, 120, 600 minutes |
+| AccountFailures | 100 | Failures across networks |
+| AccountWindowMinutes / AccountBlockMinutes | 60 / 60 | Rolling window and account lock duration |
+| Failures / WindowMinutes / BlockMinutes | 20 / 10 / 15 | Address threshold across accounts, window and deny duration |
+
+`Whitelist` exempts addresses from network and address limits. Read-only, demo
+and reserved accounts use only the address rule. The profile reports outstanding
+failures across networks and the lifetime total.
 
 ### Locale/Date Context (~10)
 
@@ -287,15 +298,16 @@ Dispatcher: `rest.admin(pPath text, pPayload jsonb)`. Requires `administrator` r
 
 | File | In create | In update | Purpose |
 |------|:---------:|:---------:|---------|
-| `table.sql` | yes | no | 18 tables + 13 triggers |
+| `table.sql` | yes | no | 21 tables and their triggers |
+| `sign-in.sql` | yes | no | Network counters and rolling account history |
 | `view.sql` | yes | yes | 14 kernel views |
 | `do.sql` | yes | yes | 8 configuration hook stubs |
-| `routine.sql` | yes | yes | 159 kernel functions |
+| `routine.sql` | yes | yes | 225 kernel routines |
 | `api.sql` | yes | yes | 13 api views + 78 api functions |
 | `profile.sql` | yes | yes | `api.set_my_profile` — the caller's own profile (1.2.47); `api.my_member_area`, `api.my_member_interface`, `api.change_my_password`, `api.decode_my_object_access` (1.2.55) |
 | `rest.sql` | yes | yes | `rest.admin` dispatcher (64 routes) |
 | `init.sql` | yes | no | Seed area types, scope, areas, interfaces, groups, system users |
-| `create.psql` | - | - | Includes all 8 files |
+| `create.psql` | - | - | Includes all 9 files |
 | `update.psql` | - | - | Includes view, routine, api, profile, rest |
 
 Registration ticket settings under `CONFIG\CurrentProject\Ticket` include the interval strings

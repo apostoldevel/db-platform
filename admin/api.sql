@@ -200,7 +200,7 @@ $$ LANGUAGE plpgsql
  *        user by the client address (SignInRouteFailed), which locks it as
  *        SignInFailed describes.
  *        Its open sessions go on, but like a sign-in, the route is refused while
- *        the account is locked or its client address is denied, before the
+ *        the account or network is locked or its address is denied, before the
  *        password is checked: the attempts stop at the lock. The
  *        route runs only as a request of its own: inside a /run batch it is
  *        refused unrun. Direct calls of SubstituteUser count nothing.
@@ -220,7 +220,6 @@ CREATE OR REPLACE FUNCTION api.su (
 AS $$
 DECLARE
   uUserId       uuid;
-  dtLock        timestamptz;
   vHost         inet;
 BEGIN
   IF session_user <> 'kernel' AND NOT IsAdmin() THEN
@@ -229,11 +228,7 @@ BEGIN
 
   uUserId := session_userid();
 
-  SELECT lock_date INTO dtLock FROM db.user WHERE id = uUserId;
-
-  IF dtLock IS NOT NULL AND dtLock >= now() THEN
-    PERFORM UserTempLockError(dtLock);
-  END IF;
+  PERFORM CheckSignInLock(uUserId, null);
 
   vHost := SignInHost(null);
 

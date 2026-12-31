@@ -9,6 +9,8 @@ DB="${1:?database name}"; shift
 PSQL=(psql -U kernel -d "$DB" -X -q -At -v ON_ERROR_STOP=1 "$@")
 RUN="race_$RANDOM$RANDOM"
 rc=0
+warnings=$(mktemp) || exit 1
+trap 'rm -f "$warnings"' EXIT
 
 fail() { echo "FAIL: $*"; rc=1; }
 counter() { "${PSQL[@]}" -c "SELECT max(p.input_error) FROM db.profile p JOIN db.user u ON u.id = p.userid WHERE u.username = '$1'"; }
@@ -32,19 +34,19 @@ attempt() {   # $1 road, $2 account, $3 its session, $4 address: the statement o
 }
 
 window() {   # $1 road, $2 requests that wait for the row of the account
-  local road="$1" name="${RUN}_w_$1" sessions line holder n i want=$((5 + $2)) pids=()
+  local net="2001:db8:$((RANDOM % 9999 + 1))" road="$1" name="${RUN}_w_$1" sessions line holder n i want=$((5 + $2)) pids=()
   mapfile -t sessions < <(new_user "$name")
   [ "${#sessions[@]}" = 3 ] || { fail "$road: no sessions"; return; }
-  for i in 1 2 3 4; do attempt signin "$name" "" "10.20.0.$i"; done | "${PSQL[@]}" >/dev/null
+  for i in 1 2 3 4; do attempt signin "$name" "" "${net}::$i"; done | "${PSQL[@]}" >/dev/null
 
-  # The fifth failure locks the account; its transaction stays open.
+  # The fifth failure locks the network; its transaction stays open.
   coproc B { "${PSQL[@]}"; }
   holder=$B_PID
-  echo "BEGIN; $(attempt signin "$name" "" 10.20.0.5) SELECT 'held';" >&"${B[1]}"
+  echo "BEGIN; $(attempt signin "$name" "" "${net}::5") SELECT 'held';" >&"${B[1]}"
   while read -r -u "${B[0]}" line; do [ "$line" = held ] && break; done
 
   for ((i = 1; i <= $2; i++)); do
-    attempt "$road" "$name" "${sessions[i - 1]}" "10.20.1.$i" | PGAPPNAME="$name" "${PSQL[@]}" >/dev/null & pids+=($!)
+    attempt "$road" "$name" "${sessions[(i - 1) % 3]}" "${net}::1:$i" | PGAPPNAME="$name" "${PSQL[@]}" >/dev/null & pids+=($!)
   done
   # Ordered by the lock, not by a sleep: until all of them wait for the row of the account.
   for i in $(seq 1 100); do
@@ -57,18 +59,21 @@ window() {   # $1 road, $2 requests that wait for the row of the account
 
   n=$(counter "$name")
   if [ "$n" = "$want" ]; then echo "ok (window $road): $want passwords checked, counter $n"; else fail "window $road: $want passwords checked, counter $n"; fi
+  local totals
+  totals=$("${PSQL[@]}" -c "SELECT failures, cardinality(attempts) FROM db.signin_failure WHERE userid = GetUser('$name')")
+  [ "$totals" = "$want|$want" ] || fail "window $road: network and account totals $totals, expected $want each"
   # the lock stands: attempts of their own transactions add nothing
-  for i in 1 2 3 4 5; do attempt "$road" "$name" "${sessions[0]}" "10.20.2.$i"; done | "${PSQL[@]}" >/dev/null
+  for i in 1 2 3 4 5; do attempt "$road" "$name" "${sessions[0]}" "${net}::2:$i"; done | "${PSQL[@]}" >/dev/null
   n=$(counter "$name")
   if [ "$n" = "$want" ]; then echo "ok (window $road): refused by the lock, counter $n"; else fail "window $road: refused by the lock, counter $n"; fi
 }
 
 stream() {   # $1 road, $2 attempts of a connection
-  local road="$1" name="${RUN}_s_$1" sessions n checked refused c i pids=()
+  local net="2001:db8:$((RANDOM % 9999 + 1))" road="$1" name="${RUN}_s_$1" sessions n checked refused c i pids=()
   mapfile -t sessions < <(new_user "$name")
   [ "${#sessions[@]}" = 3 ] || { fail "$road: no sessions"; return; }
   for c in 1 2; do
-    for ((i = 1; i <= $2; i++)); do attempt "$road" "$name" "${sessions[c]}" "10.21.$c.$((i % 250 + 1))"; done | "${PSQL[@]}" >/dev/null & pids+=($!)
+    for ((i = 1; i <= $2; i++)); do attempt "$road" "$name" "${sessions[c]}" "${net}::$c:$((i % 250 + 1))"; done | "${PSQL[@]}" >/dev/null & pids+=($!)
   done
   wait "${pids[@]}"
   n=$(counter "$name")
@@ -83,7 +88,17 @@ stream() {   # $1 road, $2 attempts of a connection
   fi
 }
 
+# The Basic handler records the same result again after rolling back the request.
+# Count every connection held at the fifth check, including the two account totals.
+{
+window basic 8
+
 window signin 3
-for road in basic route su; do window "$road" 1; done
+for road in route su; do window "$road" 1; done
 for road in signin basic route; do stream "$road" 60; done
+} 2>"$warnings"
+cat "$warnings" >&2
+if grep -Eq 'SignInFailed:|deadlock detected|ERROR:|FATAL:' "$warnings"; then
+  fail "unexpected database diagnostics"
+fi
 exit $rc

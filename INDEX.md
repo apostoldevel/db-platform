@@ -1,7 +1,7 @@
 # db-platform — INDEX
 
 > PostgreSQL Framework for Backend Development
-> Version: 1.2.18 | License: MIT
+> Version: 1.2.80 | License: MIT
 > GitHub: https://github.com/apostoldevel/db-platform
 
 ---
@@ -66,7 +66,7 @@ Loaded in dependency order (create.psql):
 | 1 | **kernel** | — | Data types, UUID, JWT, utilities (JSON, AWS-sig, base64) | [kernel/INDEX.md](kernel/INDEX.md) |
 | 2 | **oauth2** | 5 | OAuth2: providers, applications, issuers, audiences | [oauth2/INDEX.md](oauth2/INDEX.md) |
 | 3 | **locale** | 1 | Multi-language support (ISO 639-1) | [locale/INDEX.md](locale/INDEX.md) |
-| 4 | **admin** | 19 | Users, auth, sessions, scope, area, ACL, member_group, oauth2_consent | [admin/INDEX.md](admin/INDEX.md) |
+| 4 | **admin** | 22 | Users, auth, sign-in limits, sessions, scope, area, ACL, member_group, oauth2_consent | [admin/INDEX.md](admin/INDEX.md) |
 | 7 | **exception** | — | Standardized errors (~84 functions) | [exception/INDEX.md](exception/INDEX.md) |
 | 8 | **error** | 2 | Error catalog with locale-aware messages (ERR-GGG-CCC) | [error/INDEX.md](error/INDEX.md) |
 
