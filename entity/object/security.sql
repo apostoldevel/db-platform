@@ -132,14 +132,106 @@ $$ LANGUAGE SQL
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- IsReadOnlyExempt ------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Tell whether a read-only account may change an object it did not
+ *        create, by the rights it holds.
+ *
+ * The platform knows no such object and answers false. A configuration where
+ * the system creates an object on behalf of the account redefines this
+ * function, and nothing else, to name it. TRUE grants nothing: the rights on
+ * the object are asked as before.
+ *
+ * @param {uuid} pObject - Object identifier
+ * @param {uuid} pUserId - User identifier (defaults to current)
+ * @return {boolean} - TRUE if the rights of the account decide
+ * @see IsReadOnlyObject
+ * @since 1.2.78
+ */
+CREATE OR REPLACE FUNCTION IsReadOnlyExempt (
+  pObject    uuid,
+  pUserId    uuid DEFAULT current_userid()
+) RETURNS    boolean
+AS $$
+BEGIN
+  RETURN false;
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
+-- IsReadOnlyObject ------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Tell whether an object is closed to changes by a user because the
+ *        account is read-only (db.user.readonly) and the object was created by
+ *        somebody else (db.object.suid).
+ *
+ * What a read-only account was given it only reads, whatever db.aou allows;
+ * what it has created itself it changes and deletes by its rights. The owner
+ * is not looked at: an object made for the account belongs to it too. The
+ * accounts the platform keeps for itself (IsReservedUser) are read-only as
+ * accounts and work on any object; so do, outside a request of /api/v2, the
+ * services a configuration names (IsServiceCaller). The connections of kernel
+ * and postgres are not asked, as by CheckMethodObjectAccess. Nor is a session of
+ * an account the platform keeps for itself (session_userid) while it acts as the
+ * user: what is created there carries the account of the session as its creator.
+ * Only for the current user: a question about another one is about that one.
+ *
+ * @param {uuid} pObject - Object identifier
+ * @param {uuid} pUserId - User identifier (defaults to current)
+ * @return {boolean} - TRUE if the user may not change the object; false (never NULL) otherwise
+ * @see CheckObjectAccess, IsReadOnlyExempt
+ * @since 1.2.78
+ */
+CREATE OR REPLACE FUNCTION IsReadOnlyObject (
+  pObject    uuid,
+  pUserId    uuid DEFAULT current_userid()
+) RETURNS    boolean
+AS $$
+BEGIN
+  IF session_user IN ('kernel', 'postgres') THEN
+    RETURN false;
+  END IF;
+
+  IF NOT EXISTS (SELECT FROM db.user WHERE id = pUserId AND type = 'U' AND readonly) THEN
+    RETURN false;
+  END IF;
+
+  IF NOT EXISTS (SELECT FROM db.object WHERE id = pObject AND suid IS DISTINCT FROM pUserId) THEN
+    RETURN false;
+  END IF;
+
+  IF pUserId = current_userid() AND IsReservedUser(session_userid()) THEN
+    RETURN false;
+  END IF;
+
+  IF IsReservedUser(pUserId) OR (NOT IsGatewayRequest() AND IsServiceCaller(pUserId)) THEN
+    RETURN false;
+  END IF;
+
+  RETURN NOT coalesce(IsReadOnlyExempt(pObject, pUserId), false);
+END;
+$$ LANGUAGE plpgsql STABLE
+   SECURITY DEFINER
+   SET search_path = kernel, pg_temp;
+
+--------------------------------------------------------------------------------
 -- CheckObjectAccess -----------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
  * @brief Check whether a user has a specific access permission on an object.
+ *
+ * A mask with update or delete is refused to a read-only account on an object
+ * it did not create, whatever its rights (IsReadOnlyObject, 1.2.78).
+ *
  * @param {uuid} pObject - Object identifier
  * @param {bit} pMask - Required permission bits (e.g. B'100' for select)
  * @param {uuid} pUserId - User identifier (defaults to current)
  * @return {boolean} - TRUE if the user has the required permission
+ * @see IsReadOnlyObject
  * @since 1.0.0
  */
 CREATE OR REPLACE FUNCTION CheckObjectAccess (
@@ -149,6 +241,10 @@ CREATE OR REPLACE FUNCTION CheckObjectAccess (
 ) RETURNS    boolean
 AS $$
 BEGIN
+  IF pMask & B'011' <> B'000' AND IsReadOnlyObject(pObject, pUserId) THEN
+    RETURN false;
+  END IF;
+
   RETURN coalesce(coalesce(GetObjectAccessMask(pObject, pUserId), GetObjectMask(pObject, pUserId)) & pMask = pMask, false);
 END;
 $$ LANGUAGE plpgsql

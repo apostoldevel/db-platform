@@ -204,6 +204,10 @@ Plus the owner (creator) automatically gets `allow=B'111'`.
 **Primary check function**. Used in UPDATE/DELETE triggers on `db.object`.
 
 ```sql
+IF pMask & B'011' <> B'000' AND IsReadOnlyObject(pObject, pUserId) THEN
+  RETURN false;
+END IF;
+
 RETURN coalesce(
   coalesce(GetObjectAccessMask(pObject, pUserId), GetObjectMask(pObject, pUserId))
     & pMask = pMask,
@@ -212,9 +216,19 @@ RETURN coalesce(
 ```
 
 **Logic**:
-1. Look up mask in `aou` (via `GetObjectAccessMask` → `aou(pUserId, pObject)`)
-2. If not found — fallback to `aom` (via `GetObjectMask`)
-3. Check: `(mask & required_bits) == required_bits`
+1. For a mask with update or delete: refuse a read-only account (`db.user.readonly`) an object it did not create (`IsReadOnlyObject`, since 1.2.78)
+2. Look up mask in `aou` (via `GetObjectAccessMask` → `aou(pUserId, pObject)`)
+3. If not found — fallback to `aom` (via `GetObjectMask`)
+4. Check: `(mask & required_bits) == required_bits`
+
+**Read-only accounts**: what such an account was given it only reads, whatever `aou` allows; what it has created
+itself (`db.object.suid`, not `owner`) it changes and deletes by its rights. The accounts of the platform
+(`IsReservedUser`), the connections of `kernel` and `postgres` and the services of a configuration
+(`IsServiceCaller`, outside a request of `/api/v2`) are not limited, nor is a session of an account of the platform
+(`session_userid()`) while it acts as the user (`pUserId = current_userid()`): a question it asks about another user is
+answered about that user. A configuration redefines `IsReadOnlyExempt` to
+name the objects the system creates on behalf of the account. A configuration that redefines `CheckObjectAccess`
+asks `IsReadOnlyObject` itself.
 
 **Used in triggers** (automatically, in platform):
 ```sql
@@ -529,7 +543,7 @@ B'10100'  -- access + select (view only)
 | File | Contents |
 |------|----------|
 | `entity/object/table.sql` | DDL: `db.aom`, `db.aou`, `db.oma`; triggers `ft_object_after_insert`, `ft_aou_before` |
-| `entity/object/security.sql` | `aou()`, `CheckObjectAccess()`, `GetObjectMask()`, `GetObjectAccessMask()`, `DecodeObjectAccess()`, `chmodo()`, `AccessObjectUser()`, `CheckObjectMethodAccess()`, `CheckMethodOfObject()`, `CheckMethodObjectAccess()`, `IsServiceCaller()` |
+| `entity/object/security.sql` | `aou()`, `CheckObjectAccess()`, `GetObjectMask()`, `GetObjectAccessMask()`, `DecodeObjectAccess()`, `chmodo()`, `AccessObjectUser()`, `CheckObjectMethodAccess()`, `CheckMethodOfObject()`, `CheckMethodObjectAccess()`, `IsServiceCaller()`, `IsReadOnlyObject()`, `IsReadOnlyExempt()` |
 | `entity/object/view.sql` | `AccessObject`, `AccessObjectId`, `ObjectMembers`, `AOU` view |
 | `workflow/table.sql` | DDL: `db.acu`, `db.amu`; triggers `ft_acu_before`, `ft_amu_before`, `ft_method_after_insert` |
 | `admin/table.sql` | DDL: `db.member_group`, `db.user` |
