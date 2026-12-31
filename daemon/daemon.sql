@@ -2623,6 +2623,7 @@ DECLARE
   vFailure      text;     -- why the credentials were refused, once they have been
 
   vMessage      text;
+  vDetail       text;
   vContext      text;
 
   ErrorCode     int;
@@ -2646,7 +2647,7 @@ BEGIN
 
   IF vSession IS NULL THEN
     vFailure := GetErrorMessage();
-    PERFORM AuthenticateError(vFailure);
+    PERFORM AuthenticateError(vFailure, GetErrorReason());
   END IF;
 
   FOR r IN SELECT * FROM api.run(pMethod, pPath, pPayload)
@@ -2659,7 +2660,7 @@ BEGIN
   RETURN;
 EXCEPTION
 WHEN others THEN
-  GET STACKED DIAGNOSTICS vMessage = MESSAGE_TEXT, vContext = PG_EXCEPTION_CONTEXT;
+  GET STACKED DIAGNOSTICS vMessage = MESSAGE_TEXT, vDetail = PG_EXCEPTION_DETAIL, vContext = PG_EXCEPTION_CONTEXT;
 
   PERFORM SetErrorMessage(vMessage);
 
@@ -2667,8 +2668,10 @@ WHEN others THEN
 
   PERFORM WriteRequestError(null, ErrorCode, ErrorMessage, vContext);
 
-  -- what SignIn recorded of a failure was rolled back with the request: record it again
+  -- what SignIn recorded of a failure was rolled back with the request: record it again,
+  -- with the reason the error carries
   IF vFailure IS NOT NULL THEN
+    PERFORM SetErrorReason(CASE WHEN vDetail = 'wrong_password' THEN vDetail END);
     PERFORM SignInFailed(pUsername, pHost, vFailure);
   END IF;
 

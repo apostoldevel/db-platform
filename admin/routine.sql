@@ -3832,7 +3832,7 @@ BEGIN
       PERFORM SetCurrentUserId(pUserId);
     END IF;
   ELSE
-    RAISE EXCEPTION 'ERR-40300: %', GetErrorMessage();
+    RAISE EXCEPTION 'ERR-40300: %', GetErrorMessage() USING DETAIL = 'wrong_password';
   END IF;
 END;
 $$ LANGUAGE plpgsql
@@ -7149,6 +7149,55 @@ $$ LANGUAGE plpgsql
    SET search_path = kernel, pg_temp;
 
 --------------------------------------------------------------------------------
+-- AuthenticateError -----------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Raise an authentication error that carries a machine-readable reason in
+ *        its DETAIL. What was set in the session before the error is rolled back
+ *        with it; the DETAIL reaches the handler, which passes it to SetErrorReason.
+ *        Here and not in the module exception: an update loads that one after this,
+ *        and the callers below must not run without it.
+ * @param {text} pMessage - Explanation of the authentication failure
+ * @param {text} pReason - Reason code, or NULL for none
+ * @return {void}
+ * @since 1.2.77
+ * @see AuthenticateError, SetErrorReason
+ */
+CREATE OR REPLACE FUNCTION AuthenticateError (
+  pMessage    text,
+  pReason     text
+) RETURNS     void
+AS $$
+BEGIN
+  IF pReason IS NULL THEN
+    PERFORM AuthenticateError(pMessage);
+  END IF;
+
+  RAISE EXCEPTION '%', format(GetExceptionStr(401, 2), pMessage) USING DETAIL = pReason;
+END;
+$$ LANGUAGE plpgsql;
+
+--------------------------------------------------------------------------------
+-- LoginError ------------------------------------------------------------------
+--------------------------------------------------------------------------------
+/**
+ * @brief Raise the error of LoginError with a machine-readable reason.
+ * @param {text} pReason - Reason code: 'wrong_password' when the password was checked
+ *        and did not match
+ * @return {void}
+ * @since 1.2.77
+ * @see LoginError, AuthenticateError
+ */
+CREATE OR REPLACE FUNCTION LoginError (
+  pReason     text
+) RETURNS     void
+AS $$
+BEGIN
+  PERFORM AuthenticateError(GetResource(GetExceptionUUID(401, 3)), pReason);
+END;
+$$ LANGUAGE plpgsql;
+
+--------------------------------------------------------------------------------
 -- Login -----------------------------------------------------------------------
 --------------------------------------------------------------------------------
 /**
@@ -7278,7 +7327,7 @@ BEGIN
     PERFORM SetCurrentUserId(null);
     PERFORM SetOAuth2ClientId(null);
 
-    PERFORM LoginError();
+    PERFORM LoginError('wrong_password');
 
   END IF;
 
@@ -7297,7 +7346,9 @@ $$ LANGUAGE plpgsql
 /**
  * @brief Safe login wrapper: calls Login and catches exceptions.
  *        On failure, records it (SignInFailed): the account counter and lock,
- *        and the block of the address.
+ *        and the block of the address. GetErrorReason then answers
+ *        'wrong_password' if the password was checked and did not match, and
+ *        NULL after any other refusal.
  * @param {bigint} pOAuth2 - OAuth 2.0 session parameters identifier
  * @param {text} pRoleName - Username (login)
  * @param {text} pPassword - Password
@@ -7318,9 +7369,11 @@ AS $$
 DECLARE
   vClient       text;
   vMessage      text;
+  vDetail       text;
   vContext      text;
 BEGIN
   PERFORM SetErrorMessage('Success.');
+  PERFORM SetErrorReason(null);
 
   -- Inside a client request the address is the one the transport gave
   -- (SetClientHost), not one the caller passed along: a sign-in nested in
@@ -7343,9 +7396,10 @@ BEGIN
     RETURN Login(pOAuth2, pRoleName, pPassword, pAgent, pHost);
   EXCEPTION
   WHEN others THEN
-    GET STACKED DIAGNOSTICS vMessage = MESSAGE_TEXT, vContext = PG_EXCEPTION_CONTEXT;
+    GET STACKED DIAGNOSTICS vMessage = MESSAGE_TEXT, vDetail = PG_EXCEPTION_DETAIL, vContext = PG_EXCEPTION_CONTEXT;
 
     PERFORM SetErrorMessage(vMessage);
+    PERFORM SetErrorReason(CASE WHEN vDetail = 'wrong_password' THEN vDetail END);
 
     PERFORM SetCurrentSession(null);
     PERFORM SetCurrentUserId(null);
@@ -7502,10 +7556,10 @@ $$ LANGUAGE plpgsql
  *        Account: input_error of the profile grows; from 5 failures the account
  *        is locked for 1 min, from 10 for 5 min, then 25 min, 2 h, 10 h (from 25,
  *        capped). The lock closes the sign-in by a password (Login) and /su, not
- *        the open sessions of the account. An attempt the lock refused, its
- *        password unchecked, leaves the counter and the lock as they are; one
- *        that began before the last counted failure may have passed Login ahead
- *        of the lock, and is counted. Read-only
+ *        the open sessions of the account. While it stands, only an attempt
+ *        whose password was checked and did not match is counted
+ *        (GetErrorReason answers 'wrong_password'). An attempt the lock
+ *        refused leaves the counter and the lock as they are. Read-only
  *        accounts, 'demo' and the accounts the platform keeps for itself
  *        (IsReservedUser: the built-in ones and those of OAuth 2.0 clients) are
  *        neither counted nor locked; the address rule below applies to them.
@@ -7535,7 +7589,9 @@ $$ LANGUAGE plpgsql
  *
  *        Called by SignIn, and again by the daemon entries whose transaction
  *        part is rolled back by the error that ends a failed sign-in — what
- *        SignIn recorded is lost with it, and is written here once more.
+ *        SignIn recorded is lost with it, and is written here once more. The
+ *        reason is lost as well: such a caller carries it over in the DETAIL of
+ *        the error and sets it again (SetErrorReason) before the call.
  *
  *        Never raises: a failure is reported as a warning, and the refusal of
  *        the sign-in stays what it was.
@@ -7563,8 +7619,6 @@ DECLARE
   nFailures     integer;
   nThreshold    integer;
   nEntry        integer;
-
-  dtLast        timestamptz;
 BEGIN
   INSERT INTO db.log (type, code, scope, username, event, text)
   VALUES ('E', 9001, 'auth', coalesce(pRoleName, session_user), 'error', coalesce(pMessage, 'Login failed.'));
@@ -7577,19 +7631,14 @@ BEGIN
   -- account, and two failures at the threshold, queue up on it.
   SELECT * INTO up FROM db.user WHERE type = 'U' AND lower(username) = lower(pRoleName) FOR NO KEY UPDATE;
 
-  IF FOUND AND up.lock_date > now() THEN
-    SELECT max(input_error_last) INTO dtLast FROM db.profile WHERE userid = up.id;
-  END IF;
-
-  -- Under a lock, only an attempt that began before the last counted failure is
-  -- counted: attempts sent at once pass Login together and queue up on the row
-  -- above. So the time of a failure is the clock, not the start of its transaction.
-  IF up.id IS NOT NULL AND NOT up.readonly AND pRoleName != 'demo'
-     AND (up.lock_date IS NULL OR up.lock_date <= now() OR dtLast >= now())
+  -- Under a lock, only a password that was checked and did not match is counted.
+  -- Whether it was is what the check itself says (Login, SubstituteUser).
+  IF FOUND AND NOT up.readonly AND pRoleName != 'demo'
+     AND (up.lock_date IS NULL OR up.lock_date <= now() OR GetErrorReason() IS NOT DISTINCT FROM 'wrong_password')
      AND NOT IsReservedUser(up.id) THEN
     UPDATE db.profile
        SET input_error = input_error + 1,
-           input_error_last = clock_timestamp(),
+           input_error_last = now(),
            input_error_all = input_error_all + 1
      WHERE userid = up.id;
 
@@ -7701,7 +7750,8 @@ $$ LANGUAGE plpgsql STABLE
  *          /su      - ERR-403-000 (the password of the session's own user did
  *                     not match, SubstituteUser), counted for that user.
  *        The address is the client host of the request (SetClientHost), never
- *        one of the payload.
+ *        one of the payload. Whether the password did not match is the reason the
+ *        handler has set from the error (SetErrorReason); see SignInFailed.
  * @param {text} pPath - The path of the request
  * @param {jsonb} pPayload - The request payload (username)
  * @param {text} pErrorId - Error identifier of the failure (ParseMessage)

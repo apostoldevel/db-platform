@@ -535,6 +535,7 @@ DECLARE
   dtBegin       timestamptz;
 
   vMessage      text;
+  vDetail       text;
   vContext      text;
   vErrorId      text;
 
@@ -604,7 +605,7 @@ BEGIN
   RETURN;
 EXCEPTION
 WHEN others THEN
-  GET STACKED DIAGNOSTICS vMessage = MESSAGE_TEXT, vContext = PG_EXCEPTION_CONTEXT;
+  GET STACKED DIAGNOSTICS vMessage = MESSAGE_TEXT, vDetail = PG_EXCEPTION_DETAIL, vContext = PG_EXCEPTION_CONTEXT;
 
   PERFORM SetErrorMessage(vMessage);
 
@@ -613,7 +614,9 @@ WHEN others THEN
   PERFORM WriteToEventLog('E', ErrorCode, 'exception', 'error', ErrorMessage);
   PERFORM WriteToEventLog('D', ErrorCode, 'exception', 'context', vContext);
 
-  -- a failed password of /sign/in or /su was rolled back with the route: record it again
+  -- a failed password of /sign/in or /su was rolled back with the route: record it again,
+  -- with the reason the error carries
+  PERFORM SetErrorReason(CASE WHEN vDetail = 'wrong_password' THEN vDetail END);
   PERFORM SignInRouteFailed(pPath, pPayload, vErrorId, ErrorMessage);
 
   RETURN NEXT json_build_object('error', json_build_object('code', coalesce(nullif(ErrorCode, -1), 500), 'error', vErrorId, 'message', ErrorMessage));

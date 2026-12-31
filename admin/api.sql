@@ -82,7 +82,7 @@ BEGIN
   session := SignIn(CreateOAuth2(nAudience, current_scope_code()), pUserName, pPassword, pAgent, pHost);
 
   IF session IS NULL THEN
-    PERFORM AuthenticateError(GetErrorMessage());
+    PERFORM AuthenticateError(GetErrorMessage(), GetErrorReason());
   END IF;
 
   code := oauth2_current_code(session);

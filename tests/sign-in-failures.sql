@@ -252,8 +252,9 @@ BEGIN
   ASSERT current_username() = 'apibot', 'C14 the system context opens';
   PERFORM LeaveSystemContext(context);
 
-  -- C15. An attempt begun after the last counted failure, the lock standing, leaves the counter and the lock as they
-  -- are; the address is counted as before. One begun before it is counted: it may have passed Login ahead of the lock.
+  -- C15. An attempt the lock refused leaves the counter and the lock as they are, on every road; the address is counted
+  -- as before. A checked password is counted under the lock too: here by the reason alone, and by requests of their own
+  -- connections in sign-in-failures-race.sh.
   lock_id := CreateUser('signin_lock', 'right-password', 'lock probe', pPasswordChange => false);
   lock_session := GetSession(lock_id, CreateOAuth2(audience_id, ARRAY[scope_code], 'online', null, null),
                              'sign-in test', '127.0.0.1', true, false);
@@ -262,26 +263,37 @@ BEGIN
   END LOOP;
   SELECT lock_date INTO locked FROM db.user WHERE id = lock_id;
   ASSERT locked = now() + interval '1 minute', format('C15 the first lock is a minute: %s', locked - now());
-  -- one transaction has one now(): the counted failures are put behind it, as those of earlier requests are
-  UPDATE db.profile SET input_error_last = now() - interval '1 second' WHERE userid = lock_id;
-  FOR i IN 1..20 LOOP
+  ASSERT GetErrorReason() = 'wrong_password', 'C15 the reason of a checked password';
+  FOR i IN 1..18 LOOP
     PERFORM SignIn(CreateSystemOAuth2(), 'signin_lock', 'wrong', 'probe', ('10.2.0.' || (i + 1) / 2)::inet);
+    ASSERT GetErrorReason() IS NULL, 'C15 no reason: the password was not checked';
   END LOOP;
+  -- an empty password is refused before the lock is read, and is not checked either
+  ASSERT SignIn(CreateSystemOAuth2(), 'signin_lock', '', 'probe', '10.0.0.17') IS NULL AND GetErrorReason() IS NULL, 'C15 empty password';
+  -- the roads that record the failure again; a reason left by an earlier request does not count it
+  PERFORM SetErrorReason('wrong_password');
+  SELECT r INTO answer FROM daemon.authorized_fetch('signin_lock', 'wrong', 'GET', '/whoami', null, 'probe', '10.2.0.10') AS r;
+  PERFORM set_config('daemon.client_host', '', true);
+  ASSERT answer->'error'->>'code' = '401', format('C15 HTTP Basic refused: %s', answer);
+  PERFORM SetErrorReason('wrong_password');
+  SELECT r INTO answer FROM daemon.session_fetch(admin_session, session_secret(admin_session), 'POST', '/api/v1/sign/in',
+         '{"username":"signin_lock","password":"wrong"}', 'probe', '10.2.0.10') AS r;
+  PERFORM set_config('daemon.client_host', '', true);
+  ASSERT answer->'error'->>'code' = '401', format('C15 /sign/in refused: %s', answer);
   ASSERT (SELECT lock_date FROM db.user WHERE id = lock_id) = locked, 'C15 the lock does not grow while it stands';
   SELECT max(input_error) INTO n FROM db.profile WHERE userid = lock_id;
   ASSERT n = 5, format('C15 the counter does not grow while the lock stands: %s', n);
   SELECT count(*) INTO n FROM db.log WHERE scope = 'auth' AND event = 'failure' AND username = 'signin_lock' AND text LIKE '10.2.0.%';
   ASSERT n = 20, format('C15 every failure logged by the address: %s', n);
 
-  UPDATE db.profile SET input_error_last = clock_timestamp() WHERE userid = lock_id;
   FOR i IN 1..5 LOOP
-    PERFORM SignIn(CreateSystemOAuth2(), 'signin_lock', 'wrong', 'probe', '10.0.0.17');
+    PERFORM SetErrorReason('wrong_password');
+    PERFORM SignInFailed('signin_lock', '10.0.0.17', 'checked before the lock was set');
   END LOOP;
   SELECT max(input_error) INTO n FROM db.profile WHERE userid = lock_id;
-  ASSERT n = 10, format('C15 attempts begun before the last counted failure are counted: %s', n);
+  ASSERT n = 10, format('C15 checked passwords are counted under the lock: %s', n);
   ASSERT (SELECT lock_date FROM db.user WHERE id = lock_id) = now() + interval '5 minutes', 'C15 and the lock grows with them';
   SELECT lock_date INTO locked FROM db.user WHERE id = lock_id;
-  UPDATE db.profile SET input_error_last = now() - interval '1 second' WHERE userid = lock_id;
 
   -- C16. The temporary lock closes the sign-in by a password and /su, and nothing else.
   ASSERT SignIn(CreateSystemOAuth2(), 'signin_lock', 'right-password', 'probe', '10.0.0.14') IS NULL, 'C16 sign-in by the password refused';

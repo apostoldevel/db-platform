@@ -120,7 +120,7 @@ User management, authentication, authorization, sessions, and access control. Th
 
 ### Authentication & Login (~10)
 
-`Login`, `SignIn`, `SignInFailed`, `SignInUnblock`, `SignInRouteFailed`, `SignInHost`, `SignInMinutes`, `ApiRoute`, `Authenticate`, `Authorize`, `GetSession`, `CheckPassword` (2 overloads), `SetPassword`, `ChangePassword`, `CreateAuth`.
+`Login`, `SignIn`, `SignInFailed`, `SignInUnblock`, `SignInRouteFailed`, `SignInHost`, `SignInMinutes`, `ApiRoute`, `Authenticate`, `Authorize`, `GetSession`, `CheckPassword` (2 overloads), `SetPassword`, `ChangePassword`, `CreateAuth`; `AuthenticateError` and `LoginError` with a reason carried in `DETAIL`.
 
 ### Session Management (~10)
 
@@ -166,8 +166,9 @@ run one at a time has to lock what it reads.
 `SignInFailed` locks an account for a time after 5 failures (`db.user.lock_date` ahead
 of now). Since 1.2.77 only `Login` and `api.su` read this lock: open sessions
 (`SessionIn`, `CheckSessionUser`) and `GetSession` (sign-in through a provider or by a
-code) go on. An attempt the lock refused leaves the counter and the lock as they are; one
-that began before the last counted failure is counted. The accounts of `IsReservedUser`
+code) go on. While it stands, only an attempt whose password was checked and did
+not match is counted (`GetErrorReason` answers `wrong_password`); an attempt the lock
+refused leaves the counter and the lock as they are. The accounts of `IsReservedUser`
 are not locked. A lock by an administrator
 (`UserLock`, status bit 1) closes all of them.
 
