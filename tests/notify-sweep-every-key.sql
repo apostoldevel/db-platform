@@ -162,6 +162,29 @@ BEGIN
   SELECT count(*) INTO n FROM notify.queue WHERE channel = 'tt_sk_key' AND key = 'none' AND target = sLive2 AND woken IS NOT NULL;
   ASSERT n = 1, 'K6: a first row without an addressee inside the grace was not addressed';
   RAISE NOTICE 'K6 ok';
+
+  -- A missing holder inside grace consumes no slot. A changed address precedes a repeat.
+  DELETE FROM notify.queue WHERE channel IN ('tt_sk_route', 'tt_sk_key');
+  INSERT INTO pg_temp.tt_holder VALUES ('repeat', sLive), ('moved', sLive);
+  INSERT INTO notify.queue (channel, key, payload, target, seen) VALUES
+    ('tt_sk_route', 'missing', '1', NULL, clock_timestamp()),
+    ('tt_sk_route', 'repeat', '1', sLive, clock_timestamp() - interval '10 seconds'),
+    ('tt_sk_route', 'moved', '1', sDead, clock_timestamp());
+  PERFORM notify.sweep_channel('tt_sk_route', 1);
+  ASSERT EXISTS (SELECT FROM notify.queue WHERE channel = 'tt_sk_route' AND key = 'moved'
+                  AND target = sLive AND woken IS NOT NULL), 'changed route missed';
+
+  -- All repeats are eligible. Address first, then NULL, oldest wake, and lowest id.
+  INSERT INTO notify.queue (channel, key, payload, target, seen, woken)
+  SELECT 'tt_sk_key', k::text, '1', CASE WHEN k <> 5 THEN sLive2 END,
+         now() - interval '4 hours', now() - age
+    FROM unnest(ARRAY[interval '2 hours', interval '3 hours', interval '3 hours', NULL, NULL])
+         WITH ORDINALITY AS r(age, k) ORDER BY k;
+  FOREACH n IN ARRAY ARRAY[5, 4, 2, 3, 1] LOOP
+    PERFORM notify.sweep_channel('tt_sk_key', 1);
+    ASSERT EXISTS (SELECT FROM notify.queue WHERE channel = 'tt_sk_key' AND key = n::text
+                    AND target = sLive2 AND woken >= now()), format('missed key %s', n);
+  END LOOP;
 END
 $$;
 

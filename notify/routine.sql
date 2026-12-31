@@ -1130,7 +1130,9 @@ BEGIN
 
     -- the first waiting row of every key (a row without a key stands alone), less those that need
     -- nothing now: seen, addressed to the right subscriber, and inside the grace or woken less than
-    -- 3/4 sweep_every ago. Oldest first, up to the limit. The first row is the one notify.take hands
+    -- 3/4 sweep_every ago. A keyed route without a holder belongs to the unrouted pass alone.
+    -- Address changes come first, then the least recently woken rows, with id breaking ties.
+    -- The first row is the one notify.take hands
     -- out next: none while the key has a taken row (it sorts first and is not waiting), else the
     -- highest priority, then the lowest id.
     SELECT array_agg(h.id ORDER BY h.id) INTO aHeads
@@ -1143,15 +1145,20 @@ BEGIN
              ORDER BY key, CASE WHEN key IS NULL THEN id END, state DESC, priority DESC, id
           ) f
           LEFT JOIN unnest(aKeys, aHolders) AS u(k, h) ON u.k = f.key
+          LEFT JOIN notify.subscriber s ON c.affinity = 'key' AND s.id = f.target
+                AND s.state = 'active' AND s.seen > clock_timestamp() - c.alive
+          CROSS JOIN LATERAL (
+            SELECT f.target IS NULL OR f.target IS DISTINCT FROM
+                   CASE WHEN c.affinity = 'key' THEN s.id
+                        WHEN f.key IS NOT NULL THEN u.h
+                        ELSE notify.route_target(c.target_fn, f.key, c.alive)
+                   END AS changed
+          ) a
          WHERE f.state = 0
-           AND NOT (f.seen IS NOT NULL AND f.target IS NOT NULL
-                    AND (f.seen + c.grace >= dNow OR coalesce(f.woken + c.sweep_every * 3 / 4 > dNow, false))
-                    AND f.target IS NOT DISTINCT FROM
-                        CASE WHEN c.affinity = 'route' AND f.key IS NOT NULL THEN u.h
-                             WHEN c.affinity = 'route' THEN notify.route_target(c.target_fn, f.key, c.alive)
-                             WHEN notify.is_alive(f.target, c.alive) THEN f.target
-                        END)
-         ORDER BY f.id
+           AND (c.affinity <> 'route' OR f.key IS NULL OR u.h IS NOT NULL)
+           AND (a.changed OR f.seen IS NULL OR
+                (f.seen + c.grace < dNow AND (f.woken IS NULL OR f.woken + c.sweep_every * 3 / 4 <= dNow)))
+         ORDER BY a.changed DESC, CASE WHEN NOT a.changed THEN f.woken END NULLS FIRST, f.id
          LIMIT pLimit
       ) h;
   END IF;
