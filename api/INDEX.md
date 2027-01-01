@@ -126,7 +126,7 @@ Dispatcher: `rest.api(pPath text, pPayload jsonb)` — the **main entry point** 
 | `/su` | Substitute user |
 | `/search` | Full-text search |
 | `/whoami` | Current user info |
-| `/run` | Execute dynamic method |
+| `/run` | Execute a batch. Refuse `/sign/in`, `/su`, `/user/password` and `/admin/user/password` before checking passwords |
 | `/locale` | Get locale |
 | `/locale/set` | Set locale |
 | `/entity` | List entities |

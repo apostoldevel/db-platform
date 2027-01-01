@@ -514,12 +514,11 @@ BEGIN
 
     IF jsonb_typeof(pPayload) = 'array' THEN
 
-      FOR r IN SELECT * FROM jsonb_to_recordset(pPayload) AS x(id uuid, username text, oldpass text, newpass text)
+      -- Each item has its own error boundary. The next check sees the
+      -- previous item's failure or reset, including a newly set lock.
+      FOR r IN SELECT value FROM jsonb_array_elements(pPayload)
       LOOP
-        FOR e IN SELECT true AS success FROM api.change_password(coalesce(r.id, GetUser(r.username)), r.oldpass, r.newpass)
-        LOOP
-          RETURN NEXT row_to_json(e);
-        END LOOP;
+        RETURN QUERY SELECT * FROM api.run('POST', '/api/v1/admin/user/password', r.value);
       END LOOP;
 
     ELSE

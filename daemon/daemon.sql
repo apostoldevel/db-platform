@@ -3403,6 +3403,15 @@ BEGIN
 
   IF pMessage IS NOT NULL THEN
     SELECT p.code, p.message, p.error INTO nCode, message, error FROM ParseMessage(pMessage) p;
+
+    -- The caller rolled daemon.call back to its savepoint. Only the original
+    -- exception message, without DETAIL or the call arguments, reaches end.
+    IF pMessage = 'ERR-40000: Password verification failed.'
+       AND r.method = 'POST'
+       AND r.path ~ '^/api/v2/(me|users/[^/]+)/actions/change-password/?$' THEN
+      PERFORM SetErrorReason('wrong_password');
+      PERFORM SignInFailed(session_username(r.session), r.host, message);
+    END IF;
   END IF;
 
   status := coalesce(pStatus, nullif(nCode, -1), CASE WHEN pMessage IS NULL THEN 200 ELSE 500 END);

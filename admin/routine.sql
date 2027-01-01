@@ -7828,7 +7828,9 @@ $$ LANGUAGE plpgsql STABLE
  *        recorded, and calls this to record it again:
  *          /sign/in - ERR-401-002, counted for the username of the payload;
  *          /su      - ERR-403-000 (the password of the session's own user did
- *                     not match, SubstituteUser), counted for that user.
+ *                     not match, SubstituteUser), counted for that user;
+ *          /user/password and /admin/user/password - a wrong old password,
+ *                     counted for the session owner.
  *        The address is the client host of the request (SetClientHost), never
  *        one of the payload. Whether the password did not match is the reason the
  *        handler has set from the error (SetErrorReason); see SignInFailed.
@@ -7855,8 +7857,9 @@ BEGIN
 
   IF vRoute = '/sign/in' AND pErrorId = 'ERR-401-002' AND jsonb_typeof(pPayload) = 'object' THEN
     PERFORM SignInFailed(NULLIF(pPayload->>'username', ''), null, pMessage);
-  ELSIF vRoute = '/su' AND pErrorId = 'ERR-403-000' THEN
-    -- the password /su checks is the one of the session's own user (suid)
+  ELSIF (vRoute = '/su' AND pErrorId = 'ERR-403-000')
+     OR (vRoute IN ('/user/password', '/admin/user/password') AND GetErrorReason() = 'wrong_password') THEN
+    -- Both substitution and password changes count against the session owner.
     vUserName := session_username();
 
     IF vUserName IS NOT NULL THEN

@@ -817,7 +817,18 @@ CREATE OR REPLACE FUNCTION api.change_password (
 AS $$
 DECLARE
   vPassword     text;
+  uActor        uuid := coalesce(session_userid(), pId);
+  vHost         inet := SignInHost(null);
 BEGIN
+  -- As for /su, charge the session owner even when acting for another user.
+  PERFORM CheckSignInLock(uActor, vHost);
+  IF pId <> uActor THEN
+    PERFORM CheckSignInLock(pId, vHost);
+  END IF;
+  IF vHost IS NOT NULL AND NOT CheckIPTable(uActor, vHost) THEN
+    PERFORM LoginIpTableError(vHost);
+  END IF;
+
   IF length(pOldPass) = 128 THEN
     SELECT encode(hmac(secret::text, GetSecretKey(), 'sha1'), 'hex') INTO vPassword
       FROM db.user
@@ -829,10 +840,26 @@ BEGIN
   END IF;
 
   IF NOT CheckPassword(pId, pOldPass) THEN
-    RAISE EXCEPTION 'ERR-40000: %', GetErrorMessage();
+    RAISE EXCEPTION 'ERR-40000: %', GetErrorMessage()
+      USING DETAIL = CASE WHEN pId IS NOT NULL AND EXISTS (SELECT FROM db.user WHERE id = pId)
+                          THEN 'wrong_password' ELSE '' END;
   END IF;
 
+  PERFORM pg_advisory_xact_lock(hashtextextended(uActor::text, 9002));
+  -- SetPassword updates the target; take both rows in the same order
+  -- when two administrators change each other's passwords.
+  PERFORM FROM db.user WHERE id IN (uActor, pId) ORDER BY id FOR NO KEY UPDATE;
   PERFORM SetPassword(pId, pNewPass);
+
+  DELETE FROM db.signin_failure
+   WHERE userid = uActor AND network = SignInNetwork(vHost);
+  IF FOUND THEN
+    UPDATE db.profile
+       SET (input_error, input_error_last) =
+           (SELECT coalesce(sum(failures), 0), max(attempts[cardinality(attempts)])
+              FROM db.signin_failure WHERE userid = uActor)
+     WHERE userid = uActor;
+  END IF;
 END;
 $$ LANGUAGE plpgsql
    SECURITY DEFINER

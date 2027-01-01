@@ -164,11 +164,15 @@ system client's `db.user` / `db.profile` rows (`IsSystemContextLogin`), so syste
 contexts do not wait for one another there. A caller that relied on that wait to
 run one at a time has to lock what it reads.
 
-`Login` and `api.su` call `CheckSignInLock(userid, host)` before checking a password.
-`SignInFailed` counts each checked mismatch once. A successful login clears only
+`Login`, `api.su` and `api.change_password` call `CheckSignInLock(userid, host)` before checking a password.
+`SignInFailed` counts each checked mismatch once. A successful login or password change clears only
 its network (IPv4 address including mapped IPv4, IPv6 /64). Missing hosts count
 only toward the account total. Open sessions and provider sign-in continue under
 temporary locks. An administrator lock (status bit 1) still closes them.
+
+Password changes count against the session owner, including changes for another
+account. Each item of an administrator's array runs through `api.run` separately.
+The gateway records a mismatch in `daemon.end` after the handler rollback.
 
 Registry `CONFIG\Security\SignIn` defaults (1.2.80):
 

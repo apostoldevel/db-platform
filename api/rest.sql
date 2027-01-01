@@ -145,7 +145,7 @@ BEGIN
         -- would be rolled back with it. It runs only as a request of its own.
         -- ApiRoute reads the path more loosely than the dispatcher (case, no
         -- /api/v1 prefix): such spellings are refused too, never run.
-        IF ApiRoute(r.path) IN ('/sign/in', '/su') THEN
+        IF ApiRoute(r.path) IN ('/sign/in', '/su', '/user/password', '/admin/user/password') THEN
           SELECT * INTO nErrorCode, vErrorMessage, vErrorId FROM ParseMessage(GetExceptionStr(400, 1));
           arJson := ARRAY[json_build_object('error', json_build_object('code', coalesce(nullif(nErrorCode, -1), 500), 'error', vErrorId, 'message', vErrorMessage))];
         ELSE
